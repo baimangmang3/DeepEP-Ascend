@@ -13,39 +13,10 @@
 #include "../../../epilogue/activation/activation_common.hpp"
 #include "../../common/mega_moe_constants.hpp"
 
+#include "kernels/mega_moe_common/epilogue/activation/soft_bound.hpp"
+
 namespace MegaMoeOptimizedImpl {
 namespace Activation {
-// The scalar caller selects a specialization before entering the vector loop.
-// Clamp the exp argument so neither half of the quotient can overflow.
-__simd_callee__ inline void SmoothBound(AscendC::Reg::RegTensor<float>& x, float limit, AscendC::Reg::MaskReg mask)
-{
-    constexpr float cut = 1.0F / 128.0F;
-    AscendC::Reg::RegTensor<float> z, magnitude, cubic, numerator;
-    AscendC::Reg::MaskReg regular;
-    // tanh has saturated at |z|=10. Bound the ratio before doubling it.
-    AscendC::Reg::Abs(magnitude, x, mask);
-    AscendC::Reg::Muls(magnitude, magnitude, 0.1F, mask);
-    AscendC::Reg::Maxs(magnitude, magnitude, limit, mask);
-    AscendC::Reg::Div(z, x, magnitude, mask);
-    AscendC::Reg::Abs(magnitude, z, mask);
-    AscendC::Reg::CompareScalar<float, AscendC::CMPMODE::GE>(regular, magnitude, cut, mask);
-
-    // Form x*(1-z^2/3) without subtracting nearly equal exponentials.
-    // Bound the polynomial even in lanes whose result will be discarded.
-    AscendC::Reg::Mins(magnitude, magnitude, cut, mask);
-    AscendC::Reg::Mul(cubic, magnitude, magnitude, mask);
-    AscendC::Reg::Muls(cubic, cubic, -1.0F / 3.0F, mask);
-    AscendC::Reg::Adds(cubic, cubic, 1.0F, mask);
-    AscendC::Reg::Mul(cubic, cubic, x, mask);
-
-    AscendC::Reg::Muls(z, z, 2.0F, mask);
-    AscendC::Reg::Exp(z, z, mask);
-    AscendC::Reg::Adds(numerator, z, -1.0F, mask);
-    AscendC::Reg::Adds(z, z, 1.0F, mask);
-    AscendC::Reg::Div(magnitude, numerator, z, mask);
-    AscendC::Reg::Muls(magnitude, magnitude, limit, mask);
-    AscendC::Reg::Select(x, magnitude, cubic, regular);
-}
 
 using MegaMoeImpl::Activation::CAST_FP32_TO_BF16;
 using MegaMoeImpl::Activation::CAST_INPUT_TO_FP32;
@@ -57,8 +28,8 @@ struct SwiGluParams {
     float clampLimit = 0.0F;
 };
 
-template <typename InputType, bool FuseTopkWeight, bool IsStep, bool Smooth = false>
-__aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& context, const SwiGluParams& params)
+template <bool Soft, typename InputType, bool FuseTopkWeight, bool IsStep>
+__aicore__ inline void RunSwiGLUImpl(const GatedActivationTileContext<InputType>& context, const SwiGluParams& params)
 {
     const float scalarOne = 1.0F;
     const float negScalarOne = -1.0F;
@@ -106,9 +77,9 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(gateFp32Reg, gateReg, fullMask);
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(upFp32Reg, upReg, fullMask);
 
-                if constexpr (Smooth) {
-                    SmoothBound(gateFp32Reg, params.clampLimit, fullMask);
-                    SmoothBound(upFp32Reg, params.clampLimit, fullMask);
+                if constexpr (Soft) {
+                    MegaMoeSoftClamp::Bound(gateFp32Reg, -params.clampLimit, fullMask);
+                    MegaMoeSoftClamp::Bound(upFp32Reg, -params.clampLimit, fullMask);
                 } else {
                     if constexpr (!IsStep) {
                         AscendC::Reg::Mins(gateFp32Reg, gateFp32Reg, params.clampLimit, fullMask);
@@ -121,7 +92,7 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                 AscendC::Reg::Exp(expReg, negReg, fullMask);
                 AscendC::Reg::Adds(denominatorReg, expReg, scalarOne, fullMask);
                 AscendC::Reg::Div(sigmoidReg, gateFp32Reg, denominatorReg, fullMask);
-                if constexpr (IsStep) {
+                if constexpr (IsStep && !Soft) {
                     AscendC::Reg::Mins(sigmoidReg, sigmoidReg, params.clampLimit, fullMask);
                 }
                 AscendC::Reg::Mul(outputFp32Reg, sigmoidReg, upFp32Reg, fullMask);
@@ -148,9 +119,9 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(gateFp32Reg, gateReg, tailComputeMask);
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(upFp32Reg, upReg, tailComputeMask);
 
-                if constexpr (Smooth) {
-                    SmoothBound(gateFp32Reg, params.clampLimit, tailComputeMask);
-                    SmoothBound(upFp32Reg, params.clampLimit, tailComputeMask);
+                if constexpr (Soft) {
+                    MegaMoeSoftClamp::Bound(gateFp32Reg, -params.clampLimit, tailComputeMask);
+                    MegaMoeSoftClamp::Bound(upFp32Reg, -params.clampLimit, tailComputeMask);
                 } else {
                     if constexpr (!IsStep) {
                         AscendC::Reg::Mins(gateFp32Reg, gateFp32Reg, params.clampLimit, tailComputeMask);
@@ -163,7 +134,7 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                 AscendC::Reg::Exp(expReg, negReg, tailComputeMask);
                 AscendC::Reg::Adds(denominatorReg, expReg, scalarOne, tailComputeMask);
                 AscendC::Reg::Div(sigmoidReg, gateFp32Reg, denominatorReg, tailComputeMask);
-                if constexpr (IsStep) {
+                if constexpr (IsStep && !Soft) {
                     AscendC::Reg::Mins(sigmoidReg, sigmoidReg, params.clampLimit, tailComputeMask);
                 }
                 AscendC::Reg::Mul(outputFp32Reg, sigmoidReg, upFp32Reg, tailComputeMask);
@@ -182,6 +153,16 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                                                    additionalPaddingStoreMask);
             }
         }
+    }
+}
+
+template <typename InputType, bool FuseTopkWeight, bool IsStep>
+__aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& context, const SwiGluParams& params)
+{
+    if (params.clampLimit < 0.0f) {
+        RunSwiGLUImpl<true, InputType, FuseTopkWeight, IsStep>(context, params);
+    } else {
+        RunSwiGLUImpl<false, InputType, FuseTopkWeight, IsStep>(context, params);
     }
 }
 
