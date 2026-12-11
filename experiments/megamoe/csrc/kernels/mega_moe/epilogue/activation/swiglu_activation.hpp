@@ -83,6 +83,10 @@ __aicore__ inline void RunSwiGLUImpl(const GatedActivationTileContext<InputType>
 
                 SwiGluFp32<false, IsStep && !Soft>(outputFp32Reg, gateFp32Reg, upFp32Reg, negReg, expReg, denominatorReg,
                                           sigmoidReg, fullMask, params.clampLimit);
+                if constexpr (Soft && FuseTopkWeight) {
+                    AscendC::Reg::Cast<bfloat16_t, float, CAST_FP32_TO_BF16>(outputReg, outputFp32Reg, fullMask);
+                    AscendC::Reg::Cast<float, bfloat16_t, CAST_INPUT_TO_FP32>(outputFp32Reg, outputReg, fullMask);
+                }
                 if constexpr (FuseTopkWeight) {
                     AscendC::Reg::Mul(outputFp32Reg, outputFp32Reg, weightReg, fullMask);
                 }
@@ -119,6 +123,10 @@ __aicore__ inline void RunSwiGLUImpl(const GatedActivationTileContext<InputType>
 
                 SwiGluFp32<false, IsStep && !Soft>(outputFp32Reg, gateFp32Reg, upFp32Reg, negReg, expReg, denominatorReg,
                                           sigmoidReg, tailComputeMask, params.clampLimit);
+                if constexpr (Soft && FuseTopkWeight) {
+                    AscendC::Reg::Cast<bfloat16_t, float, CAST_FP32_TO_BF16>(outputReg, outputFp32Reg, tailComputeMask);
+                    AscendC::Reg::Cast<float, bfloat16_t, CAST_INPUT_TO_FP32>(outputFp32Reg, outputReg, tailComputeMask);
+                }
                 if constexpr (FuseTopkWeight) {
                     AscendC::Reg::Mul(outputFp32Reg, outputFp32Reg, weightReg, tailComputeMask);
                 }
