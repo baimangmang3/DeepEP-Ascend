@@ -26,9 +26,8 @@ def select_hosts(config, ep, master=None):
     hosts = config["hosts"]
     if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
         raise ValueError("hosts must be a list of IPv4 addresses")
-    nodes = (ep + 7) // 8
-    if len(hosts) != nodes or len(set(hosts)) != len(hosts):
-        raise ValueError(f"EP{ep} requires exactly {nodes} distinct hosts")
+    if len(hosts) != ep // 8 or len(set(hosts)) != len(hosts):
+        raise ValueError(f"EP{ep} requires exactly {ep // 8} distinct hosts")
     for host in hosts:
         ipaddress.IPv4Address(host)
     master = master or config.get("master") or hosts[0]
@@ -39,27 +38,16 @@ def select_hosts(config, ep, master=None):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ep-size", type=int, choices=(*range(2, 9), *range(16, 65, 8), 128), default=64)
+    parser.add_argument("--ep-size", type=int, choices=(32, 64, 128), default=64)
     parser.add_argument("--hosts-file", type=Path, required=True, help="User-owned JSON with hosts and optional master")
     parser.add_argument("--master-ip")
     parser.add_argument("--shared-code", type=Path, default=Path(os.environ.get("SHARED_CODE", ROOT)))
     parser.add_argument("--config", default="deepseek_v4_pro")
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
-    parser.add_argument("--variable-token-counts", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument(
-        "--capacity",
-        type=int,
-        help="Shared SymmBuffer capacity; defaults to the largest requested BS",
-    )
-    parser.add_argument("--route-weight-before-quant", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--mode", choices=("perf", "accuracy"), default="perf")
-    parser.add_argument(
-        "--require-ll",
-        action="store_true",
-        help="Require every rank to execute the registered LL panel path",
-    )
+    parser.add_argument("--measure-timer", action="store_true", help="Measure timer-on/off kernel duration on all ranks")
     parser.add_argument("--no-timer", action="store_true", help="Disable timer collection and parsing")
     timer_parse = parser.add_mutually_exclusive_group()
     timer_parse.add_argument(
@@ -67,7 +55,7 @@ def parse_args(argv=None):
         dest="parse_timer",
         action="store_true",
         default=None,
-        help="Parse master ranks after success (default when timer is enabled)",
+        help="Parse master ranks 0-7 after success (default when timer is enabled)",
     )
     timer_parse.add_argument(
         "--no-parse-timer",
@@ -88,6 +76,8 @@ def parse_args(argv=None):
 
 
 def make_plan(args):
+    if args.measure_timer and args.mode != "perf":
+        raise ValueError("--measure-timer requires --mode perf")
     root = args.shared_code.resolve(strict=True)
     config_path = Path(args.config)
     if not config_path.is_file():
@@ -104,9 +94,6 @@ def make_plan(args):
         raise ValueError("BS values must be distinct integers in [1,65536]")
     if config["model"]["num_experts"] % args.ep_size:
         raise ValueError("Global experts must divide EP size")
-    capacity = args.capacity if args.capacity is not None else max(batches)
-    if not max(batches) <= capacity <= 65536:
-        raise ValueError("capacity must be an integer in [largest BS, 65536]")
     if (
         not all(1024 <= port <= 65535 for port in (args.master_port, args.shmem_port))
         or args.master_port == args.shmem_port
@@ -132,17 +119,12 @@ def make_plan(args):
     return dict(
         root=str(root),
         hosts=hosts,
-        ep_size=args.ep_size,
-        ranks_per_node=min(args.ep_size, 8),
         config=config,
-        capacity=capacity,
-        variable_token_counts=args.variable_token_counts,
         input=args.input,
-        route_weight_before_quant=getattr(args, "route_weight_before_quant", None),
         routing=args.routing,
         mode=args.mode,
-        require_ll=args.require_ll,
         timer=not args.no_timer,
+        measure_timer=args.measure_timer,
         parse_timer=not args.no_timer and args.parse_timer is not False,
         wheel=wheel,
         skip_build=args.skip_build,
@@ -264,9 +246,20 @@ def run_stage(plan, run_dir, stage, ranks=None, bs=None, password=None):
             log.close()
 
 
-def summarize(run_dir, batches, world):
+def summarize(run_dir, batches, world, *, measure_timer=False):
     lines = []
     for bs in batches:
+        if measure_timer:
+            case = run_dir / f"bs_{bs}/rank_0/bs_{bs}"
+            report = json.loads((case / "timer_pair.json").read_text(encoding="utf-8"))
+            off, on = report["timer0"]["p50_us"], report["timer1"]["p50_us"]
+            if (report["ranks"] != world or report["samples_per_mode"] != 60 or
+                    not all(math.isfinite(x) and x > 0 for x in (off, on)) or
+                    not math.isclose(report["overhead_pct"], 100 * (on / off - 1), abs_tol=1e-9)):
+                raise ValueError(f"Invalid paired timer report under {case}")
+            lines.append(f"[PERF] EP={world} BS={bs} rank-max P50 timer0={off:.3f}us "
+                         f"timer1={on:.3f}us overhead={report['overhead_pct']:+.2f}%")
+            continue
         path = run_dir / f"bs_{bs}/rank_0/bs_{bs}/profiling.json"
         report = json.loads(path.read_text(encoding="utf-8"))
         mean = report["mean_us"]
@@ -281,18 +274,6 @@ def summarize(run_dir, batches, world):
         samples = report["per_rank_rounds_us"]
         rounds = report["rounds"]
         recorded_rounds = report.get("recorded_rounds", 0)
-        critical = report.get("rank_max_all_rounds")
-        if (
-            not isinstance(critical, dict)
-            or critical.get("aggregation") != "all_rounds_max_rank"
-            or critical.get("recorded_rounds") != recorded_rounds
-            or not math.isfinite(critical.get("p50_us", float("nan")))
-            or not math.isfinite(critical.get("p95_us", float("nan")))
-            or critical["p50_us"] <= 0
-            or critical["p95_us"] <= 0
-            or len(critical.get("rank_max_rounds_us", ())) != recorded_rounds
-        ):
-            raise ValueError(f"Missing/invalid all-rounds rank-max summary: {path}")
         if (
             report.get("iteration_selection") != "tail_half_ceil"
             or recorded_rounds < 1
@@ -308,11 +289,10 @@ def summarize(run_dir, batches, world):
         ):
             raise ValueError(f"Incomplete/invalid performance rounds: {path}")
         lines.append(
-            f"[PERF] EP={world} BS={bs} "
-            f"rank-max-all-rounds P50={critical['p50_us']:.3f}us "
-            f"P95={critical['p95_us']:.3f}us "
-            f"backend={report.get('backend', '')} ll={report.get('last_launched_ll', False)} "
-            f"rounds={rounds}/{recorded_rounds} (all rounds; kernel-Duration timer=off)"
+            f"[PERF] EP={world} BS={bs} MegaMoe E2E={mean:.3f}us "
+            f"rank-max-mean={report['rank_max_mean_us']:.3f}us "
+            f"rounds={rounds}/{recorded_rounds} (last ceil(iters/2)) "
+            f"kernel-Duration rank-min-mean timer=off"
         )
         breakdown = run_dir / f"bs_{bs}/bs_{bs}/timer/timer_breakdown.txt"
         if breakdown.exists():
@@ -450,7 +430,7 @@ def main(argv=None):
     # 共享 checkout 只允许本入口的一项部署/测试，避免并行安装和编译互相覆盖。
     with (runs / ".batch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        tag = f"ep{plan['ep_size']}_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
+        tag = f"ep{len(plan['hosts']) * 8}_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
         run_dir = runs / tag
         (run_dir / "logs").mkdir(parents=True)
         plan["run_id"] = tag
@@ -482,18 +462,17 @@ def main(argv=None):
                     call("run", bs=bs)
                 except (Exception, KeyboardInterrupt):
                     if plan["mode"] == "accuracy":
-                        summarize_accuracy(run_dir, completed + [bs], plan["ep_size"], launch_ok=False)
+                        summarize_accuracy(run_dir, completed + [bs], len(plan["hosts"]) * 8, launch_ok=False)
                     raise
                 completed.append(bs)
                 if plan["mode"] == "perf":
-                    summarize(run_dir, completed, plan["ep_size"])
-                elif not summarize_accuracy(run_dir, completed, plan["ep_size"]):
+                    summarize(run_dir, completed, len(plan["hosts"]) * 8, measure_timer=plan["measure_timer"])
+                elif not summarize_accuracy(run_dir, completed, len(plan["hosts"]) * 8):
                     raise RuntimeError("Accuracy checks incomplete/failed; see summary.txt")
             if plan["parse_timer"]:
-                print("[TIMER] Parsing master ranks automatically; per-rank JSON only, no global merge", flush=True)
+                print("[TIMER] Parsing master ranks 0-7 automatically; per-rank JSON only, no global merge", flush=True)
                 call("parse", ranks=[0])
         print(f"[DONE] {'prepared' if args.prepare_only else 'all nodes completed'}: {run_dir}", flush=True)
-        return run_dir
 
 
 def interrupt(*_):

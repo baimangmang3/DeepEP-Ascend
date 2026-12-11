@@ -56,15 +56,7 @@ def existing_wheel(root, installed):
     return candidates[0]
 
 
-def route_weight_options(plan):
-    pre = plan.get("route_weight_before_quant")
-    if pre is None:
-        return []
-    return ["--route-weight-before-quant" if pre else "--no-route-weight-before-quant"]
-
-
 def benchmark_command(plan, run_dir, rank, bs):
-    variable = plan.get("variable_token_counts")
     command = [
         sys.executable,
         "-I",
@@ -73,7 +65,7 @@ def benchmark_command(plan, run_dir, rank, bs):
         "--nnodes",
         str(len(plan["hosts"])),
         "--nproc-per-node",
-        str(plan.get("ranks_per_node", 8)),
+        "8",
         "--node-rank",
         str(rank),
         "--master-addr",
@@ -88,15 +80,10 @@ def benchmark_command(plan, run_dir, rank, bs):
         str(run_dir / "case.json"),
         "--bs-values",
         str(bs),
-        "--capacity",
-        str(plan["capacity"]),
         "--mode",
         plan["mode"],
-        *(["--require-ll"] if plan.get("require_ll") else []),
-        *([] if variable is None else ["--variable-token-counts" if variable else "--no-variable-token-counts"]),
         "--input",
         plan["input"],
-        *route_weight_options(plan),
         "--routing",
         plan["routing"],
         "--output-dir",
@@ -104,13 +91,14 @@ def benchmark_command(plan, run_dir, rank, bs):
     ]
     if plan["mode"] == "accuracy":
         command += ["--check-tokens", "0", "--golden-dir", str(Path(plan["root"]) / "benchmark-golden")]
+    if plan.get("measure_timer"):
+        command += ["--measure-timer"]
     if plan["timer"]:
-        command += ["--timer", "--timer-ranks", f"0-{plan.get('ranks_per_node', 8) - 1}"]
+        command += ["--timer", "--timer-ranks", "0-7"]
     return command
 
 
 def golden_command(plan, run_dir, rank, bs):
-    local = plan.get("ranks_per_node", 8)
     return [
         sys.executable,
         "-I",
@@ -120,16 +108,12 @@ def golden_command(plan, run_dir, rank, bs):
         str(run_dir / "case.json"),
         "--bs-values",
         str(bs),
-        "--capacity",
-        str(plan["capacity"]),
-        *(["--panel"] if plan.get("require_ll") else []),
         "--ep-size",
-        str(len(plan["hosts"]) * local),
+        str(len(plan["hosts"]) * 8),
         "--ranks",
-        f"{rank * local}-{(rank + 1) * local - 1}",
+        f"{rank * 8}-{rank * 8 + 7}",
         "--input",
         plan["input"],
-        *route_weight_options(plan),
         "--routing",
         plan["routing"],
         "--golden-dir",
@@ -181,11 +165,10 @@ with open(sys.argv[1], "w") as f:
 
     interfaces = json.loads(run(["ip", "-j", "-4", "addr", "show", "up"], capture=True))
     interface = interface_for(plan["hosts"][rank], interfaces)
-    local = plan.get("ranks_per_node", 8)
     os.environ.update(
         OMP_NUM_THREADS="1",
         PYTHONUNBUFFERED="1",
-        ASCEND_RT_VISIBLE_DEVICES=",".join(map(str, range(local))),
+        ASCEND_RT_VISIBLE_DEVICES="0,1,2,3,4,5,6,7",
         DEEPEP_SHMEM_ENDPOINT=f"tcp://{plan['hosts'][0]}:{plan['shmem_port']}",
     )
     if args.stage == "preflight":
@@ -198,7 +181,7 @@ with open(sys.argv[1], "w") as f:
                 "-c",
                 "import numpy, torch, torch_npu; "
                 "print(torch.__version__, torch_npu.__version__); "
-                f"assert torch.npu.device_count() >= {local}, 'Need {local} visible NPU devices'",
+                "assert torch.npu.device_count() >= 8, 'Need eight visible NPU devices'",
             ]
         )
         run(["npu-smi", "info"])
@@ -265,9 +248,10 @@ with open(sys.argv[1], "w") as f:
         if rank != 0:
             raise ValueError("Only the master parses the selected timer ranks")
         for bs in plan["config"]["bs_values"]:
-            resources = run_dir / f"bs_{bs}/rank_0/bs_{bs}/resources.json"
-            if resources.exists() and read_json(resources).get("backend") == "urma":
-                # The benchmark already exported the per-rank URMA traces.
+            directory = run_dir / f"bs_{bs}/bs_{bs}/timer"
+            if (directory / "rank_0_urma_trace.json").is_file():
+                if not all((directory / f"rank_{r}_urma_trace.json").is_file() for r in range(8)):
+                    raise RuntimeError(f"Incomplete URMA traces under {directory}")
                 continue
             run(
                 [
@@ -277,7 +261,7 @@ with open(sys.argv[1], "w") as f:
                     "deep_ep_experimental.megamoe.timer",
                     str(run_dir / f"bs_{bs}/bs_{bs}/timer"),
                     "--ranks",
-                    f"0-{local - 1}",
+                    "0-7",
                 ]
             )
 
