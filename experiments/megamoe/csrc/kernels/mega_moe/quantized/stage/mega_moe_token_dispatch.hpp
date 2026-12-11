@@ -750,10 +750,10 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
             static_cast<uint32_t>(expectEpoch));
         SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
         if (scratch.expertTokenNumsOutTensor.GetValue(0) != 0) {
-            // 快照尚未全部到达：保留原 bypass-DCache 轮询，不引入反复 DMA 的可见性假设。
-            // VF 已剥离 UB epoch，因此回退必须从 GM 重读，不能再次判断 UB 高位。
+            // A matching epoch is stable for this launch. Re-read only missing slots.
             __gm__ int32_t* rawCountGm = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.expertCountRecvPtr);
             for (uint32_t slotIdx = 0U; slotIdx < rawCountElementCount; ++slotIdx) {
+                if (scratch.cumsumInfoTensor.GetValue(slotIdx) != -1) continue;
                 int32_t slotValue = AscendC::ReadGmByPassDCache(rawCountGm + slotIdx);
                 while (((slotValue >> 24) & 0xFF) != expectEpoch) {
                     int64_t startCycle = AscendC::GetSystemCycle();
