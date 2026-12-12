@@ -616,7 +616,7 @@ __aicore__ inline bool MegaMoe<TemplateMegaMoeTypeFunc>::TryRunSharedExpertActiv
 }
 
 // AIC 等共享 Activation 写完再读；非量化 AIV0 可先做权重 Prologue，L1 槽位仍由跨核事件保护。
-// AIV1 完成本核路由阶段后归还 UB 写回槽，三种角色通过各自的事件独立推进。
+// AIC/AIV0 处理共享 GMM2，AIV1 可以独立结束路由 Combine。
 template <TemplateMegaMoeTypeClass>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail()
 {
@@ -625,14 +625,6 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail
         if constexpr (g_coreType == AIC) {
             // Includes the deferred final routed GMM2 wave and cores without any owned tiles.
             SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
-
-        } else {
-            if (GetSubBlockIdx() != 0U) {
-                // Routed activation and communication used the same UB. Retire those
-                // transfers before letting the paired AIC write the first shared tile.
-                PipeBarrier<PIPE_ALL>();
-                SharedGmm2AivCompletion::InitConsumer();
-            }
         }
 
         if constexpr (g_coreType == AIC || COMBINE_NO_QUANT != COMBINE_NO_QUANT) {
@@ -642,7 +634,6 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail
         // Non-quantized AIV0 enters the weight prologue directly after the previous
         // prologue drains. Existing AIC/AIV0 credits protect L1 reuse without a GM gate.
         ProcessSharedExpertGmm2();
-        if constexpr (g_coreType == AIC) SharedGmm2AivCompletion::DrainProducer();
     }
 }
 
@@ -657,7 +648,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm2
     int32_t vecSetSyncCom = 0;
     GmmRuntimeState runtimeState{startBlockIdx, vecSetSyncCom, gmm2PingPongIdx_};
     GMMAddrInfo gmmAddrInfo{};
-    constexpr bool aivWriteback = ENABLE_A8W4;
+    // FIX publishes each shared tile directly to GM before the readiness counter advances.
+    constexpr bool aivWriteback = false;
     for (uint32_t sharedExpertIdx = 0U; sharedExpertIdx < sharedExpertNum_; ++sharedExpertIdx) {
         UpdateSharedExpertGmm2GlobalBuffer<ActivationQuantOutType, SharedWeightType, QuantScaleOutType, GMM1_TILE_M>(
             commonConfig_, gmmExecutionConfig_, params_.workspaceInfo, sharedWeightTensorListAddrs_, gmmAddrInfo,
