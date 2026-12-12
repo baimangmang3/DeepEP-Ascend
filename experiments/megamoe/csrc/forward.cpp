@@ -126,7 +126,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     int64_t shared_experts = 0;
     bool shared_weight_fp8 = false;
     if (has_shared) {
-        TORCH_CHECK(is_a8w4, "shared experts currently require A8W4 weights");
+        TORCH_CHECK(is_a8w4 || use_optimized, "A8W8 shared experts require the optimized kernel");
         CheckTensor(*shared_weight1, 3, "shared_weight1");
         CheckTensor(*shared_weight2, 3, "shared_weight2");
         CheckTensor(*shared_weight_scales1, 4, "shared_weight_scales1");

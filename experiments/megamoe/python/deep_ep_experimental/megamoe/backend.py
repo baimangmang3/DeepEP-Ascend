@@ -102,9 +102,7 @@ def mte_config_supported(
         return False
     if not (256 <= intermediate <= 4096 and intermediate % 128 == 0):
         return False
-    if not (0 <= num_shared_experts <= 8) or (num_shared_experts > 0 and mma_type != "fp8xfp4"):
-        return False
-    return True
+    return 0 <= num_shared_experts <= (1 if mma_type == "fp8xfp8" else 8)
 
 
 def select_session_backend(

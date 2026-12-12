@@ -67,6 +67,8 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
     assert backend_mod.select_session_backend(ext, 4, 384, 4096, 6, 7168, 3072, "fp8xfp4", 0) == "urma"
 
     # Automatic fallbacks at session level (no error raised):
+    assert backend_mod.mte_config_supported(64, 576, 3072, 8, 7168, 3072, "fp8xfp8", 1)
+    assert not backend_mod.mte_config_supported(64, 576, 3072, 8, 7168, 3072, "fp8xfp8", 2)
     # 1. fp8xfp8 routed A8W8
     assert backend_mod.select_session_backend(ext, 4, 32, 4096, 8, 4096, 1536, "fp8xfp8", 0) == "mte"
     # 2. num_shared_experts > 1
@@ -185,10 +187,14 @@ def _quantize_deepinfer(x):
     return codes, scales
 
 
-def _expert_forward_ext(x, w1, w2, *, activation_clamp=None, route_weights=None, deepinfer_quant=False):
+def _expert_forward_ext(
+    x, w1, w2, *, activation_clamp=None, route_weights=None, deepinfer_quant=False, soft_clamp=False
+):
     first = bf16(x @ w1.T)
+    if soft_clamp:
+        first = activation_clamp * np.tanh(first / activation_clamp)
     gate, up = np.split(first, 2, axis=-1)
-    if activation_clamp is not None:
+    if activation_clamp is not None and not soft_clamp:
         gate = np.minimum(gate, activation_clamp)
         up = np.clip(up, -activation_clamp, activation_clamp)
     activated = gate / (1.0 + np.exp(np.clip(-gate, -80.0, 80.0))) * up
@@ -214,6 +220,7 @@ def _cpu_moe_reference(
     shared_bf16=None,
     x_bf16_for_shared=None,
     activation_clamp=None,
+    soft_clamp=False,
     route_weight_before_quant=False,
     deepinfer_quant=False,
 ):
@@ -231,18 +238,23 @@ def _cpu_moe_reference(
                         l1[le],
                         l2[le],
                         activation_clamp=activation_clamp,
+                        soft_clamp=soft_clamp,
                         route_weights=wts[tok, slot],
                         deepinfer_quant=deepinfer_quant,
                     )
                     np.add.at(out, tok, contrib)
                 else:
-                    contrib = _expert_forward_ext(x_deq[tok], l1[le], l2[le], activation_clamp=activation_clamp)
+                    contrib = _expert_forward_ext(
+                        x_deq[tok], l1[le], l2[le], activation_clamp=activation_clamp, soft_clamp=soft_clamp
+                    )
                     np.add.at(out, tok, contrib * wts[tok, slot, None])
     if shared_raw is not None:
         sl1 = unpack_weight(shared_raw[0], weight_bits=shared_bits)
         sl2 = unpack_weight(shared_raw[1], weight_bits=shared_bits)
         for s_idx in range(sl1.shape[0]):
-            out += _expert_forward_ext(x_deq, sl1[s_idx], sl2[s_idx], activation_clamp=activation_clamp)
+            out += _expert_forward_ext(
+                x_deq, sl1[s_idx], sl2[s_idx], activation_clamp=activation_clamp, soft_clamp=soft_clamp
+            )
     elif shared_bf16 is not None:
         sw1, sw2 = shared_bf16
         xin = x_bf16_for_shared if x_bf16_for_shared is not None else x_deq
@@ -433,6 +445,32 @@ def _live_worker(rank: int, world: int, port: int):
     ref_w8 = _cpu_moe_reference(x_deq, ids, wts, all_w8_raw, routed_bits=8)
     assert error_metrics(y_w8.float().cpu().numpy(), ref_w8)["relative_rmse"] < 0.02
     buf_w8.destroy()
+
+    # A small limit distinguishes tanh bounding from hard clipping on these normalized inputs.
+    act = "swiglu_soft_clamp"
+    limit = 0.25
+    buf_mlg = SymmBuffer(group, E, 512, K, H, intermediate, num_shared_experts=1, mma_type="fp8xfp8", activation=act)
+    try:
+        for step, bs in enumerate((32, 257, 32)):
+            _, q, sf, deq, routes, gates = make_inputs(bs, 2400 + step)
+            buf_mlg.x[:bs].copy_(torch.from_numpy(q).view(torch.float8_e4m3fn))
+            buf_mlg.x_sf[:bs].copy_(torch.from_numpy(sf).view(torch.float8_e8m0fnu))
+            buf_mlg.topk_idx[:bs].copy_(torch.from_numpy(routes))
+            buf_mlg.topk_weights[:bs].copy_(torch.from_numpy(gates))
+            y = torch.empty((bs, H), dtype=torch.bfloat16, device=device)
+            fp8_fp4_mega_moe(
+                y, w8_l1, w8_l2, buf_mlg, sl1_fp8_nz, sl2_fp8_nz, activation=act, activation_clamp=limit
+            )
+            torch_npu.npu.synchronize()
+            assert buf_mlg.last_launched_backend == "mte_optimized"
+            ref = _cpu_moe_reference(
+                deq, routes, gates, all_w8_raw, routed_bits=8, shared_raw=shared_fp8_raw,
+                activation_clamp=limit, soft_clamp=True,
+            )
+            metrics = error_metrics(y.float().cpu().numpy(), ref)
+            assert metrics["relative_rmse"] < 0.02, f"MLG A8W8 BS={bs}: {metrics}"
+    finally:
+        buf_mlg.destroy()
 
     buf_pre = SymmBuffer(group, E, 512, K, H, intermediate, route_weight_before_quant=True)
     for bs_pre, exp_b in ((128, "mte_optimized"), (512, "urma")):
