@@ -145,8 +145,10 @@ class SymmBuffer:
             integer("world_size", size, 2, 1024 if bf16 else 128)
             integer("ranks_per_node", ranks_per_node, 0, size)
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
-            if (activation != "swiglu" and (activation != "swiglu_soft_clamp" or mma_type != "fp8xfp4")) or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
-                raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
+            if mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
+                raise ValueError("Expected fp8xfp4, fp8xfp8 or bf16xbf16")
+            if activation != "swiglu" and (bf16 or activation != "swiglu_soft_clamp"):
+                raise ValueError("Only quantized SwiGLU supports swiglu_soft_clamp")
             if bf16:
                 if hidden % 256 or intermediate_hidden % 256:
                     raise ValueError("hidden must be divisible by 256; intermediate_hidden by 256")
@@ -192,8 +194,10 @@ class SymmBuffer:
                     num_shared_experts,
                 )
                 urma_capable = session_backend == "urma"
-            if mma_type != "fp8xfp4" and num_shared_experts:
-                raise ValueError("Shared experts currently require FP8xFP4 weights")
+            if bf16 and num_shared_experts:
+                raise ValueError("Shared experts require quantized inference")
+            if mma_type == "fp8xfp8" and num_shared_experts > 1:
+                raise ValueError("A8W8 supports at most one shared expert")
             if type(route_weight_before_quant) is not bool or type(variable_token_counts) is not bool:
                 raise TypeError("route_weight_before_quant and variable_token_counts must be bool")
             if variable_token_counts and mma_type != "fp8xfp4":
@@ -267,7 +271,9 @@ class SymmBuffer:
             if not getattr(ext, "quantized_enabled", True):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
             if mte_capable:
-                req_opt = route_weight_before_quant or variable_token_counts
+                req_opt = route_weight_before_quant or variable_token_counts or (
+                    mma_type == "fp8xfp8" and (num_shared_experts == 1 or activation == "swiglu_soft_clamp")
+                )
                 try:
                     mte_symm_bytes = int(
                         ext.buffer_size(size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, req_opt)
@@ -1294,6 +1300,8 @@ def _run(
         sw1, sw2 = shared[:2]
         if sw1.dtype != sw2.dtype:
             raise TypeError("Shared L1 and L2 weights must use the same dtype")
+        if b.mma_type == "fp8xfp8" and sw1.dtype != torch.float8_e4m3fn:
+            raise TypeError("A8W8 requires FP8 E4M3 shared weights")
         if real_torch and sw1.dtype == torch.bfloat16:
             shared_is_bf16 = True
             if shared[2] is not None or shared[3] is not None:
