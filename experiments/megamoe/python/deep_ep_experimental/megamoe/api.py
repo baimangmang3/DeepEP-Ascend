@@ -365,6 +365,16 @@ class SymmBuffer:
         runtime_kwargs = dict(bf16=bf16, debug_collectives=debug_collectives)
         if session_backend != "mte":
             runtime_kwargs["backend"] = session_backend
+        # Keep the MTE plan and request dedicated UDMA queues only for MLG decode.
+        if (size == 64 and num_max_tokens_per_rank == 96 and hidden == 7168 and intermediate_hidden == 3072
+                and num_topk == 8 and num_experts == 576 and num_shared_experts == 1
+                and mma_type == "fp8xfp4" and not variable_token_counts and not need_grad
+                and activation == "swiglu_soft_clamp" and session_backend == "mte"):
+            import os
+            from .backend import _board_supports_udma, get_backend_override
+            if (get_backend_override() is None and _board_supports_udma()
+                    and os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") in ("", "dedicated")):
+                runtime_kwargs["backend"] = "urma"
         self._runtime = _MegaRuntime(group, capacity, timeout, **runtime_kwargs)
         if bf16:
             self._runtime.barrier()

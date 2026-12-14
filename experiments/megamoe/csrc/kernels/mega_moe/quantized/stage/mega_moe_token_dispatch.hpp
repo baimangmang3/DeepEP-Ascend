@@ -67,7 +67,7 @@ struct ExpertDispatchCoreRange {
 // 行槽/credit跨专家owner范围存活；真正完成后才能发布ready，三类任务的常驻UB互不覆盖。
 struct DispatchCopyProgress {
     uint32_t issuedRows = 0U;
-    int32_t pendingRow = -1;
+    uint32_t storedRows = 0U;
 };
 
 // 一次只保留一个待发布owner范围；槽号跨任务递增，不能在yield时重置或消费empty事件。
@@ -118,6 +118,12 @@ __aicore__ inline LocalTensor<ActivationType> GetDispatchCopyBuffer(const TokenD
         context.quantTokenScaleAlignBytes / sizeof(ActivationType));
 }
 
+// The route tag and a prefetched weight must never share word zero.
+__aicore__ inline bool UsePackedDispatchRoute(const Params& params)
+{
+    return UseMlgDecode(params.tilingData) && params.tilingData->topkWeightsPrefetch == 0U;
+}
+
 template <bool IsBufferReuse, bool TopkWeightsPrefetch, typename ActivationType>
 __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& context, const Params& params,
                                                      TokenDispatchScratch<ActivationType>& scratch, int32_t bufferIdx,
@@ -134,16 +140,29 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     }
     DataCopy(copyTmpTensor, remoteRankGlobalTensor[remoteCopyOffset], context.quantTokenScaleAlignBytes);
     SetFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
+    // Signal this row before issuing the next read; a late flag serializes the whole read queue.
+    const int32_t topkSlot = topkIndex % static_cast<int32_t>(params.tilingData->topK);
+    if (params.tilingData->topkWeightsPrefetch != 0U) {
+        SetFlag<HardEvent::MTE2_S>(eventId);
+    }
+    scratch.metaInfoTensor.SetValue(bufferIdx * INT32_PER_256B + TOKEN_ID, copyIdx);
 
     // 与DS相同，DMA进行时由Scalar直接写路由metadata；保留原256B/row ABI，单独隔离协议收益。
     // 该行只有一个owner；真正发布ready前会等待payload写出并执行DDR barrier。
-    const int32_t topkSlot = topkIndex % static_cast<int32_t>(params.tilingData->topK);
+
     scratch.metaInfoTensor.SetValue(bufferIdx * INT32_PER_256B + TOPK_INDEX, topkSlot);
     auto route = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
                  static_cast<uint64_t>(copyIdx) * INT32_PER_256B;
-    WriteGmByPassDCache(route + RANK_ID, remoteRankIdx);
-    WriteGmByPassDCache(route + TOKEN_ID, tokenIndex);
-    WriteGmByPassDCache(route + TOPK_INDEX, topkSlot);
+    if (UsePackedDispatchRoute(params)) {
+        // The per-token TopK index is already a flat destination row (token*8+slot).
+        // Rank uses 6 bits. Rows 0..767 fit in the low 16 bits.
+        WriteGmByPassDCache(route + RANK_ID, static_cast<int32_t>(
+            0x80000000U | (static_cast<uint32_t>(remoteRankIdx) << 16U) | static_cast<uint32_t>(topkIndex)));
+    } else {
+        WriteGmByPassDCache(route + RANK_ID, remoteRankIdx);
+        WriteGmByPassDCache(route + TOKEN_ID, tokenIndex);
+        WriteGmByPassDCache(route + TOPK_INDEX, topkSlot);
+    }
 }
 
 // copyIdx 是 workspace 绝对行号；待写行可能来自上一个 peer，不能再读取已复用的 route-index 缓冲。
@@ -162,14 +181,10 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     WaitFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
     LocalTensor<ActivationType> tokenScaleBuffer = GetDispatchCopyBuffer(context, scratch, bufferIdx);
     if (params.tilingData->topkWeightsPrefetch != 0U) {
-        // payload与权重随同一个MTE2完成；Scalar读UB前需要自己的完成边界。
-        // 注意：Fetch 刚通过 WriteGmByPassDCache 写出 TOPK_INDEX，尚未经过 DSB_DDR，
-        // 不可立即 ReadGmByPassDCache 回读同一 GM 地址，应直接读取同槽 UB 缓存的 topkSlot。
-        SetFlag<HardEvent::MTE2_S>(eventId);
-        WaitFlag<HardEvent::MTE2_S>(eventId);
         auto metadata = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
                         static_cast<uint64_t>(copyIdx) * META_INFO_SIZE;
         const int32_t slot = scratch.metaInfoTensor.GetValue(bufferIdx * INT32_PER_256B + TOPK_INDEX);
+        WaitFlag<HardEvent::MTE2_S>(eventId);
         auto bits = tokenScaleBuffer[context.quantTokenAlignBytes + context.quantScaleAlignBytes]
                         .template ReinterpretCast<int32_t>();
         WriteGmByPassDCache(metadata + WEIGHT_INDEX, bits.GetValue(slot));
@@ -184,7 +199,22 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     SetFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
 }
 
-// 环形槽持续跨 peer 使用：先发起下一行读，再写出上一行，避免每个小 peer 段都排空 MTE。
+// Drain in issue order. Destination rows can be strided, so keep the row in the slot, not in a running prefix.
+template <typename ActivationType, typename QuantScaleType, bool TopkWeightsPrefetch>
+__aicore__ inline void FlushDispatchRows(const TokenDispatchConfig& context, const Params& params,
+                                          TokenDispatchScratch<ActivationType>& scratch,
+                                          DispatchCopyProgress& progress, uint32_t keep)
+{
+    while (progress.issuedRows - progress.storedRows > keep) {
+        const uint32_t slot = progress.storedRows % context.bufferConfig.bufferCount;
+        const int32_t row = scratch.metaInfoTensor.GetValue(slot * INT32_PER_256B + TOKEN_ID);
+        StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
+            context, params, scratch, slot, row);
+        ++progress.storedRows;
+    }
+}
+
+// 环形槽持续跨 peer 使用：用满可用的远端读槽，再写回最早的一行，避免每个小 peer 段都排空 MTE。
 template <typename ActivationType, typename QuantScaleType, bool TopkWeightsPrefetch>
 __aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, const Params& params,
                                             GM_ADDR* winRankAddr, TokenDispatchScratch<ActivationType>& scratch,
@@ -197,17 +227,32 @@ __aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, 
     GlobalTensor<ActivationType> remoteRankGlobalTensor;
     remoteRankGlobalTensor.SetGlobalBuffer(
         reinterpret_cast<__gm__ ActivationType*>(winRankAddr[remoteRankIdx] + context.quantWinOffset));
-    for (int32_t issueIdx = 0; issueIdx < copyNum; ++issueIdx) {
-        // 单槽没有读写重叠空间，必须先写出；否则 reuse 会等一个尚未发布的 MTE3 事件。
-        if (bufferCount == 1 && progress.pendingRow >= 0) {
-            StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch,
-                                                                                               0, progress.pendingRow);
-            progress.pendingRow = -1;
+    uint32_t encoded = 0U;
+    if (copyNum <= 2 && UseMlgDecode(params.tilingData)) {
+        const uint32_t slot = static_cast<uint32_t>(copyStartIdx / context.routeIndexAlignSize);
+        // Each source owns nine counters padded to 16 words. If the copy ring
+        // overlaps the snapshot, fetch the original tagged word from GM.
+        const uint32_t stride = static_cast<uint32_t>(CalcMteExpertCountRankStride(params.tilingData->moeExpertPerRank));
+        const uint32_t offset = remoteRankIdx * stride + (slot >> 6U);
+        const auto gm = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.expertCountRecvPtr);
+        const uint32_t word = context.bufferConfig.routeItemsPerBatch >= 64U * stride ?
+            static_cast<uint32_t>(scratch.validTopkIndexTensor.GetValue(offset)) :
+            static_cast<uint32_t>(ReadGmByPassDCache(gm + offset));
+        if ((word & 0x800000U) != 0U) {
+            const uint32_t ordinal = (copyStartIdx - slot * context.routeIndexAlignSize) / sizeof(int32_t);
+            encoded = 0x80000000U | ((word & 0x3fffffU) >> (11U * ordinal));
         }
+    }
+    for (int32_t issueIdx = 0; issueIdx < copyNum; ++issueIdx) {
+        const uint32_t keep = (params.tilingData->topkWeightsPrefetch != 0U || UsePackedDispatchRoute(params)) ? bufferCount - 1U :
+                              (bufferCount > 1 ? 1U : 0U);
+        FlushDispatchRows<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
+            context, params, scratch, progress, keep);
         int32_t issueBufferIdx = progress.issuedRows % bufferCount;
         // count/route到达协议已经保证该GM索引可见；短任务无需再做DMA→UB→MTE2_S。
         const auto route = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.maskRecvPtr + copyStartIdx);
-        int32_t topkIndex = ReadGmByPassDCache(route + issueIdx);
+        int32_t topkIndex = encoded ? static_cast<int32_t>((encoded >> (11U * issueIdx)) & 0x7ffU) :
+            ReadGmByPassDCache(route + issueIdx);
         if (progress.issuedRows < static_cast<uint32_t>(bufferCount)) {
             FetchDispatchTokenAndMetaInfo<false, TopkWeightsPrefetch>(context, params, scratch, issueBufferIdx,
                                                                       topkIndex, remoteRankIdx, rowDstOffset + issueIdx,
@@ -217,11 +262,6 @@ __aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, 
                                                                      topkIndex, remoteRankIdx, rowDstOffset + issueIdx,
                                                                      remoteRankGlobalTensor);
         }
-        if (progress.pendingRow >= 0) {
-            StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
-                context, params, scratch, (progress.issuedRows - 1U) % bufferCount, progress.pendingRow);
-        }
-        progress.pendingRow = rowDstOffset + issueIdx;
         ++progress.issuedRows;
     }
 }
@@ -229,13 +269,10 @@ __aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, 
 template <typename ActivationType, typename QuantScaleType, bool TopkWeightsPrefetch>
 __aicore__ inline void DrainDispatchCopyBuffers(const TokenDispatchConfig& context, const Params& params,
                                                 TokenDispatchScratch<ActivationType>& scratch,
-                                                const DispatchCopyProgress& progress)
+                                                DispatchCopyProgress& progress)
 {
     uint32_t bufferCount = context.bufferConfig.bufferCount;
-    if (progress.pendingRow >= 0) {
-        StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
-            context, params, scratch, (progress.issuedRows - 1U) % bufferCount, progress.pendingRow);
-    }
+    FlushDispatchRows<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch, progress, 0U);
     uint32_t used = progress.issuedRows < bufferCount ? progress.issuedRows : bufferCount;
     for (uint32_t bufferIdx = 0U; bufferIdx < used; ++bufferIdx) {
         TEventID eventId = static_cast<TEventID>(bufferIdx);
@@ -317,13 +354,9 @@ __aicore__ inline void FinishDispatchOwnedRows(const TokenDispatchConfig& contex
     ConsumeRouteBatch<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, winRankAddr, scratch, batch,
                                                                            progress);
     if (async != nullptr) {
-        // 最后一行必须先真正提交，yield不是省略末行。metadata/行槽保持到下次复用。
-        if (progress.pendingRow >= 0) {
-            StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
-                context, params, scratch, (progress.issuedRows - 1U) % context.bufferConfig.bufferCount,
-                progress.pendingRow);
-            progress.pendingRow = -1;
-        }
+        // Submit the entire tail before publishing this slice's completion.
+        FlushDispatchRows<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
+            context, params, scratch, progress, 0U);
         async->expertIdx = expertIdx;
         async->completed = completed;
         async->pending = true;
@@ -410,6 +443,35 @@ __aicore__ inline void DispatchOwnedExpertRows(const TokenDispatchConfig& contex
     uint32_t coreGlobalRowEnd = coreRange.expertGlobalRowBegin + coreRange.localExpertRowEnd;
     // prefix 单调递增，二分找到与本核首行相交的第一个 source rank，避免从 rank 0 线性扫描。
     uint32_t sourceRankIdx = FindDispatchSourceRank(common, scratch, localExpertId, coreGlobalRowBegin);
+    if (UseMlgDecode(params.tilingData) && async == nullptr) {
+        // Each local owner has a single clipped contiguous interval.
+        // Start MTE2 at the first nonempty peer instead of buffering
+        // all route descriptors. The resident inclusive prefix is final.
+        DispatchCopyProgress rows{};
+        uint32_t dst = coreGlobalRowBegin;
+        const uint32_t first = localExpertId * 64U;
+        uint32_t before = first + sourceRankIdx == 0U ? 0U :
+            static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(first + sourceRankIdx - 1U));
+        for (; dst < coreGlobalRowEnd && sourceRankIdx < 64U; ++sourceRankIdx) {
+            const uint32_t slot = first + sourceRankIdx;
+            const uint32_t after = static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(slot));
+            if (after > dst) {
+                const uint32_t stop = after < coreGlobalRowEnd ? after : coreGlobalRowEnd;
+                const uint64_t index = static_cast<uint64_t>(slot) * context.routeIndexAlignSize +
+                                       static_cast<uint64_t>(dst - before) * sizeof(int32_t);
+                IssuePeerTokenCopies<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
+                    context, params, winRankAddr, scratch, dst, sourceRankIdx, index, stop - dst, rows);
+                dst = stop;
+            }
+            before = after;
+        }
+        DrainDispatchCopyBuffers<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
+            context, params, scratch, rows);
+        PublishGmm1TileReady(syncLayout, params, localExpertId, static_cast<int32_t>(PipelineTileM),
+                             static_cast<int32_t>(coreRange.localExpertRowBegin),
+                             static_cast<int32_t>(dst - coreRange.expertGlobalRowBegin));
+        return;
+    }
     int32_t dispatchedRowCount = 0;
     DispatchRouteBatch batch{};
     DispatchCopyProgress localProgress{};
@@ -656,6 +718,22 @@ __aicore__ inline void DispatchTokenRange(const TokenDispatchConfig& context, co
     }
 }
 
+__simd_vf__ inline void RestorePairCountsVF(__ubuf__ uint32_t* counts, uint32_t experts)
+{
+    auto all = AscendC::Reg::CreateMask<uint32_t, AscendC::Reg::MaskPattern::ALL>();
+    AscendC::Reg::RegTensor<uint32_t> raw, n, one, result;
+    AscendC::Reg::Duplicate(one, 1U, all);
+    for (uint32_t e = 0; e < experts; ++e) {
+        AscendC::Reg::LoadAlign(raw, counts + e * 64U);
+        AscendC::Reg::MaskReg encoded;
+        AscendC::Reg::Compares<uint32_t, AscendC::CMPMODE::GE>(encoded, raw, 0x800000U, all);
+        AscendC::Reg::ShiftRights(n, raw, static_cast<int16_t>(22), all);
+        AscendC::Reg::Sub(n, n, one, all);
+        AscendC::Reg::Select(result, n, raw, encoded);
+        AscendC::Reg::StoreAlign(counts + e * 64U, result, all);
+    }
+}
+
 template <typename ActivationType>
 __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, const Params& params,
                                            TokenDispatchScratch<ActivationType>& scratch, uint32_t expectedEpoch)
@@ -711,16 +789,16 @@ __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, c
 // Wave 进入逐专家流水前一次准备完整 count 表；每个物理 block 只发布一次 ready。
 // W4 Wave-ahead 路径同时将 prefix 持久化到 GM，避免后续 Activation 覆盖 UB 后丢失 Dispatch 状态。
 template <bool NeedCumsumReload = false, bool PublishOccupancy = false, typename ActivationType>
-__aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfig& common,
+__aicore__ inline int32_t PrepareMoeExpertTokenCountTable(const MoeStageCommonConfig& common,
                                                        const BlockWorkspaceContext& countWorkspace,
                                                        const Params& params,
                                                        TokenDispatchScratch<ActivationType>& scratch)
 {
     if constexpr (g_coreType == AIC) {
-        return;
+        return 0;
     }
     if (GetSubBlockIdx() != 1U) {
-        return;
+        return 0;
     }
 
     uint32_t rawCountElementCount = common.worldSize * common.moeExpertPerRank;
@@ -767,6 +845,11 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
     }
     SyncFuncStatic<AscendC::HardEvent::S_V, SYNC_EVENT_ID2>();
 
+    if (UseMlgDecode(params.tilingData)) {
+        asc_vf_call<RestorePairCountsVF>(reinterpret_cast<__ubuf__ uint32_t*>(scratch.cumsumInfoTensor.GetPhyAddr()),
+                                         common.moeExpertPerRank);
+        PipeBarrier<PIPE_V>();
+    }
     ComputeExpertCountTables(scratch.cumsumInfoTensor, scratch.expertTokenNumsOutTensor, common.moeExpertPerRank,
                              common.worldSize, params.tilingData->maxOutputSize);
     SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
@@ -778,7 +861,6 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
         DataCopyPad(scratch.cumsumInfoGlobalTensor, scratch.cumsumInfoTensor,
                     {1U, rawCountElementCount * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
     }
-    SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID2>();
 
     __gm__ int32_t* countTableReady =
         reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagSendCntCalToUpdParamsPtr) +
@@ -789,7 +871,13 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
         // 两者都在原MTE3完成后发布；不能按本地发送token数判断接收侧为空。
         readyState = scratch.cumsumInfoTensor.GetValue(rawCountElementCount - 1U) == 0 ? 1 : 2;
     }
+    // Scalar occupancy computation only reads the UB tables. Finish the
+    // immutable GM export before releasing any cube or vector consumer.
+    SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID2>();
     WriteGmByPassDCache(countTableReady, readyState);
+    // This producer completed MTE3 before publishing the persistent
+    // signal. It can consume the exact value without polling itself.
+    return readyState;
 }
 
 /*
