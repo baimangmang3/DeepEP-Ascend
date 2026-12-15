@@ -61,6 +61,46 @@ def test_fp8_weights_remain_nd_without_fp4_format_cast(backend):
     assert not any(isinstance(event, tuple) and event[0] == "format_cast" for event in backend.events)
 
 
+def test_mlg_a8w8_shared_soft_clamp(backend, monkeypatch):
+    act = "swiglu_soft_clamp"
+    config = dict(mma_type="fp8xfp8", activation=act)
+    group = backend.buffer.group
+    with pytest.raises(ValueError, match="at most one shared expert"):
+        api.SymmBuffer(group, 4, 17, 2, 1024, 256, num_shared_experts=2, **config)
+    buf = api.SymmBuffer(group, 4, 17, 2, 1024, 256, num_shared_experts=1, **config)
+
+    def pair(count, n, k):
+        return (
+            Tensor(np.zeros((count, n, k)), "float8_e4m3fn"),
+            Tensor(np.full((count, n, k // 64, 2), 127), "float8_e8m0fnu"),
+        )
+
+    try:
+        assert buf._mte_capable and not buf._urma_capable
+        buf.topk_idx.data[:] = [0, 1]
+        buf.topk_weights.data[:] = [0.4, 0.6]
+        routed = api.transform_weights_for_mega_moe(pair(2, 512, 1024), pair(2, 1024, 256), activation=act)
+        shared = api.transform_weights_for_mega_moe(
+            pair(1, 512, 1024), pair(1, 1024, 256), activation=act, shared=True
+        )
+        y = Tensor(np.zeros((17, 1024)), "bfloat16")
+        with pytest.raises(ValueError, match="requires activation_clamp"):
+            api.fp8_fp4_mega_moe(y, *routed, buf, *shared, activation=act)
+        packed = tuple((Tensor(np.zeros((1, 1, 1)), "uint8"), scale) for _, scale in shared)
+        with pytest.raises(TypeError, match="FP8 E4M3 shared weights"):
+            api.fp8_fp4_mega_moe(y, *routed, buf, *packed, activation=act, activation_clamp=7.0)
+        buf.prepare(17)
+        buf._plan.optimized_available = True
+        forward = Mock(return_value=(y, Tensor([0, 0], "int32")))
+        monkeypatch.setattr(buf._plan, "forward", forward)
+        api.fp8_fp4_mega_moe(y, *routed, buf, *shared, activation=act, activation_clamp=7.0)
+        args = forward.call_args.args
+        assert [args[i].npu_format for i in (4, 5, 9, 10)] == [2, 2, 51, 51]
+        assert args[13] is y and args[14:] == (True, -7.0)
+    finally:
+        buf.destroy()
+
+
 def test_store_group_public_configuration_and_prepare_without_process_group(backend, monkeypatch):
     from deep_ep._store import StoreGroup
 

@@ -145,8 +145,10 @@ class SymmBuffer:
             integer("world_size", size, 2, 1024 if bf16 else 128)
             integer("ranks_per_node", ranks_per_node, 0, size)
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
-            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
-                raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
+            if mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
+                raise ValueError("Expected fp8xfp4, fp8xfp8 or bf16xbf16")
+            if activation != "swiglu" and (bf16 or activation != "swiglu_soft_clamp"):
+                raise ValueError("Only quantized SwiGLU supports swiglu_soft_clamp")
             if bf16:
                 if hidden % 256 or intermediate_hidden % 256:
                     raise ValueError("hidden must be divisible by 256; intermediate_hidden by 256")
@@ -192,8 +194,10 @@ class SymmBuffer:
                     num_shared_experts,
                 )
                 urma_capable = session_backend == "urma"
-            if mma_type != "fp8xfp4" and num_shared_experts:
-                raise ValueError("Shared experts currently require FP8xFP4 weights")
+            if bf16 and num_shared_experts:
+                raise ValueError("Shared experts require quantized inference")
+            if mma_type == "fp8xfp8" and num_shared_experts > 1:
+                raise ValueError("A8W8 supports at most one shared expert")
             if type(route_weight_before_quant) is not bool or type(variable_token_counts) is not bool:
                 raise TypeError("route_weight_before_quant and variable_token_counts must be bool")
             if variable_token_counts and mma_type != "fp8xfp4":
@@ -267,7 +271,9 @@ class SymmBuffer:
             if not getattr(ext, "quantized_enabled", True):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
             if mte_capable:
-                req_opt = route_weight_before_quant or variable_token_counts
+                req_opt = route_weight_before_quant or variable_token_counts or (
+                    mma_type == "fp8xfp8" and (num_shared_experts == 1 or activation == "swiglu_soft_clamp")
+                )
                 try:
                     mte_symm_bytes = int(
                         ext.buffer_size(size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, req_opt)
@@ -359,6 +365,16 @@ class SymmBuffer:
         runtime_kwargs = dict(bf16=bf16, debug_collectives=debug_collectives)
         if session_backend != "mte":
             runtime_kwargs["backend"] = session_backend
+        # Keep the MTE plan and request dedicated UDMA queues only for MLG decode.
+        if (size == 64 and num_max_tokens_per_rank == 96 and hidden == 7168 and intermediate_hidden == 3072
+                and num_topk == 8 and num_experts == 576 and num_shared_experts == 1
+                and mma_type == "fp8xfp4" and not variable_token_counts and not need_grad
+                and activation == "swiglu_soft_clamp" and session_backend == "mte"):
+            import os
+            from .backend import _board_supports_udma, get_backend_override
+            if (get_backend_override() is None and _board_supports_udma()
+                    and os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") in ("", "dedicated")):
+                runtime_kwargs["backend"] = "urma"
         self._runtime = _MegaRuntime(group, capacity, timeout, **runtime_kwargs)
         if bf16:
             self._runtime.barrier()
@@ -910,8 +926,8 @@ def transform_weights_for_mega_moe(
     import torch
     import torch_npu
 
-    if activation != "swiglu":
-        raise NotImplementedError("Only SwiGLU is supported")
+    if activation not in ("swiglu", "swiglu_soft_clamp"):
+        raise NotImplementedError(f"Unsupported activation: {activation}")
     if layout not in ("auto", "tiled", "legacy") or type(keep_planar) is not bool:
         raise ValueError("layout must be auto, tiled or legacy and keep_planar must be bool")
     integer("legacy_batch_size", legacy_batch_size, 1, 65536)
@@ -1103,6 +1119,7 @@ def _run(
     timer=None,
     cumulative_stats=None,
     activation_clamp=None,
+    soft_clamp=False,
 ):
     import torch
 
@@ -1117,6 +1134,10 @@ def _run(
         ):
             raise ValueError("activation_clamp must be None or finite positive FP32")
         activation_clamp = float(activation_clamp)
+    if soft_clamp and activation_clamp is None:
+        raise ValueError("swiglu_soft_clamp requires activation_clamp")
+    # The private tiling scalar encodes soft bounds by sign, leaving the device ABI unchanged.
+    encoded_clamp = -activation_clamp if soft_clamp else activation_clamp
     from .backend import select_call_backend
     from .weights import WeightHandle
 
@@ -1289,6 +1310,8 @@ def _run(
         sw1, sw2 = shared[:2]
         if sw1.dtype != sw2.dtype:
             raise TypeError("Shared L1 and L2 weights must use the same dtype")
+        if b.mma_type == "fp8xfp8" and sw1.dtype != torch.float8_e4m3fn:
+            raise TypeError("A8W8 requires FP8 E4M3 shared weights")
         if real_torch and sw1.dtype == torch.bfloat16:
             shared_is_bf16 = True
             if shared[2] is not None or shared[3] is not None:
@@ -1362,7 +1385,7 @@ def _run(
                     *shared,
                     out,
                     False,
-                    activation_clamp,
+                    encoded_clamp,
                     routed_table,
                     shared_table,
                     shared_is_nz,
@@ -1399,9 +1422,9 @@ def _run(
                 use_optimized = optimized and (tiled or w1.dtype == torch.float8_e4m3fn)
                 call_shared = (None, None, None, None) if force_s0_mte else shared
                 if routed_table is not None or shared_table is not None:
-                    native_args = (use_optimized, activation_clamp, routed_table, shared_table)
+                    native_args = (use_optimized, encoded_clamp, routed_table, shared_table)
                 elif use_optimized or activation_clamp is not None:
-                    native_args = (use_optimized, activation_clamp)
+                    native_args = (use_optimized, encoded_clamp)
                 result = b._plan.forward(
                     data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *call_shared, out, *native_args
                 )
@@ -1420,7 +1443,9 @@ def _run(
                     proj1 = torch.matmul(bf16_in, sw1_2d.t()).float()
                     half_i = proj1.shape[1] // 2
                     gate, up = proj1[:, :half_i], proj1[:, half_i:]
-                    if activation_clamp is not None:
+                    if soft_clamp:
+                        gate, up = (activation_clamp * torch.tanh(proj1 / activation_clamp)).chunk(2, dim=-1)
+                    elif activation_clamp is not None:
                         gate = torch.clamp(gate, max=activation_clamp)
                         up = torch.clamp(up, min=-activation_clamp, max=activation_clamp)
                     act = F.silu(gate) * up
@@ -1461,7 +1486,7 @@ def fp8_fp4_mega_moe(
     timer is a fresh buffer.allocate_timer() for a separate diagnostic call.
     Routed weights are applied after GMM2; see README numerical compatibility.
     """
-    if recipe != (1, 1, 32) or activation != "swiglu" or fast_math is not True:
+    if recipe != (1, 1, 32) or activation not in ("swiglu", "swiglu_soft_clamp") or fast_math is not True:
         raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU and default math only")
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
@@ -1486,6 +1511,7 @@ def fp8_fp4_mega_moe(
         timer=timer,
         cumulative_stats=cumulative_local_expert_recv_stats,
         activation_clamp=activation_clamp,
+        soft_clamp=activation == "swiglu_soft_clamp",
     )
 
 

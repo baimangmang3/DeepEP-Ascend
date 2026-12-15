@@ -816,12 +816,14 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
     if constexpr (g_coreType == AIV) {
         PipeBarrier<PIPE_ALL>();
-        SyncAll<true>();
     }
-
     if (sharedExpertNum_ > 0) {
+        // Shared GMM2 reads activation tiles from all AIVs, even on ranks with no routed work.
+        SyncAll<false>();
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::SHARED_EXPERT_GMM2);
         ProcessSharedExpertGmm2();
+    } else if constexpr (g_coreType == AIV) {
+        SyncAll<true>();
     }
 }
 

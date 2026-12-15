@@ -10,7 +10,7 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
-| W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 不支持 |
+| W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 每卡 0 或 1 个 FP8 共享专家 |
 | BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe` | 不支持 |
 
 ## 1. 输入、输出与公开接口
@@ -39,11 +39,11 @@ def fp8_fp4_mega_moe(
 | `sym_buffer.topk_idx` | int32 `[B,K]`，全局专家 ID，同 token 不重复且不能为 -1 |
 | `sym_buffer.topk_weights` | FP32 `[B,K]` 路由权重；BF16/FP8 输入均从 buffer 读取路由 |
 | `l1_weights / l2_weights` | 两对 `(weight, scale)`，W4A8 使用 FP4 E2M1，W8A8 使用 FP8 E4M3，两者的 scale 均为 E8M0 |
-| `shared_l1_weights / shared_l2_weights` | 仅 W4A8 支持。两对共享权重须同时传入，可同为打包 FP4 或原生 FP8 E4M3，scale 均为 E8M0。数量与 buffer 的 S 一致，默认不使用 |
+| `shared_l1_weights / shared_l2_weights` | 两对共享权重须同时传入。W8A8 使用 FP8 E4M3，W4A8 可用打包 FP4 或 FP8 E4M3。scale 均为 E8M0。数量与 buffer 的 S 一致，默认不使用 |
 | `cumulative_local_expert_recv_stats` | 可选 int32 `[L]`，在原值上累加专家接收 token 数 |
 | `timer` | 可选，仅 W4A8 支持。单独诊断时传入新分配的 `buffer.allocate_timer()` |
 
-`recipe/activation/activation_clamp/fast_math` 当前仅支持签名中的默认值。所有张量在 buffer 所在 NPU 上。
+`recipe` 和 `fast_math` 使用默认值。量化推理支持 `swiglu` 和 `swiglu_soft_clamp`，后者要求有限正数 `activation_clamp`。所有张量在 buffer 所在 NPU 上。
 量化输入 buffer 是普通 NPU 存储。传入已有的 FP8 数据和 scale 时，`AIV_QUANT` 负责打包到通信区，不会再次量化。
 
 在测试或推理前调用 `w1, w2 = transform_weights_for_mega_moe(raw_w1, raw_w2)`，从原始 ND 权重准备输入。这一步不计入算子耗时。两种量化格式的原始布局如下。
@@ -53,7 +53,7 @@ def fp8_fp4_mega_moe(
 | GMM1 | `[L,2I,H/2]` | `[L,2I,H]` | `[L,2I,H/64,2]` |
 | GMM2 | `[L,H,I/2]` | `[L,H,I]` | `[L,H,I/64,2]` |
 
-原始 GMM1 权重沿输出维先放 Gate，再放 Up。W4A8 优化入口使用按计算块打包的路由权重和 E8M0 scale，将 Gate 与 Up 按 128 列配对，所有支持的 BS 都沿用这套执行布局。与 GitCode 一致，`keep_planar` 默认为 `True`，准备融合 GMM1 布局时也保留一份 planar 布局。传入 `keep_planar=False` 可只保留执行所需的布局。W8A8 的 FP8 权重保持原布局。
+原始 GMM1 权重沿输出维先放 Gate，再放 Up。W4A8 优化入口使用按计算块打包的路由权重和 E8M0 scale，将 Gate 与 Up 按 128 列配对，所有支持的 BS 都沿用这套执行布局。与 GitCode 一致，`keep_planar` 默认为 `True`，准备融合 GMM1 布局时也保留一份 planar 布局。传入 `keep_planar=False` 可只保留执行所需的布局。W8A8 的路由专家 FP8 权重保持 ND 布局。共享专家的两次投影使用 `shared=True` 转换为 NZ。
 
 默认准备的路由权重可与 FP4 共享专家一起使用。首次调用会为实际 BS 准备并缓存兼容布局。图捕获前，先用同一组权重和批量范围（BS≤256 或 BS>256）执行一次普通前向。若需在模型加载阶段完成转换，可显式使用 `layout="legacy", legacy_batch_size=BS`。显式 `layout="tiled"` 要求使用优化入口。
 
@@ -65,6 +65,8 @@ W4A8 在单卡 BS > 256 时将路由 GMM2 延后一波。完成当前波 GMM1 �
 W4A8 的 `SymmBuffer` 支持 `variable_token_counts=True`，允许各 rank 的输入 token 数不同。屏蔽位置使用专家编号 `-1` 和权重 `0`。设置 `route_weight_before_quant=True` 时，在中间激活量化前乘路由权重，适用于 TopK 不超过 8 的 W4A8。前向的 `activation_clamp` 参数用于限制激活范围。
 
 量化路径支持 `retain_prepared_plan()` 保留计算图的执行计划和工作区。无共享专家的优化 W4A8 路径在普通完整前向后可调用 `enable_compute_replay()`，让同一 BS 的后续调用重放本地专家计算。重放期间输出缓冲区保持原值。调用 `disable_compute_replay()` 或切换 BS 会清除重放状态；再次启用前需执行一次普通完整前向。保留多个 BS 的图计划会保留各自的工作区。底层本地计算计划通过 `prepare_local_compute(data, scales, counts)` 接收分发后的输入和专家计数，构造时要求 `route_weight_before_quant=False`。
+
+MLG 的 A8W8 使用 `mma_type="fp8xfp8"`、`num_shared_experts=1`。在 `SymmBuffer`、权重转换和前向中指定 `activation="swiglu_soft_clamp"`，前向传入模型配置中的正数 `activation_clamp=L`。路由和共享专家分别对 gate、up 执行 `L * tanh(x / L)`，再计算 SwiGLU。使用 MTE 优化路径，各 rank 输入相同 BS，路由权重在 GMM2 后应用。共享专家结果已计入输出。
 
 下面以 W4A8 为例，`SymmBuffer` 中的模型参数与测试 JSON 含义相同。各 rank 在设置本机 NPU 后建立通信组。
 
@@ -279,6 +281,7 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 | 参数 | 默认 / 作用 |
 | --- | --- |
 | `--mode perf\|accuracy` | 默认 perf 执行性能测试；accuracy 检查全量输出和专家计数 |
+| `--measure-timer` | 性能模式下全部 EP rank 执行关、开、开、关四组打点对照。每组预热 10 轮、采样 30 轮。每轮清 L2、设备侧对齐，只统计 MegaMoE kernel。先取当轮最慢 rank，再统计 P50/P95/P99。 |
 | `--input fp8\|bf16` | 默认 fp8；只改变输入类型，权重仍为 FP4 |
 | `--config NAME或路径` | 默认 `deepseek_v4_pro`；可传模型 JSON 路径 |
 | `--bs-values 96,4096` | 覆盖 JSON 中 BS 列表；每个 BS 单独启动 |
@@ -291,6 +294,8 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 | `--skip-build / --wheel 路径` | 复用已安装身份匹配的唯一 wheel / 指定共享 wheel；不再编译，但仍向各机安装 |
 | `--prepare-only / --plan` | 只部署并检查 / 只预览 |
 | `--timeout 秒` | 每阶段、每 BS 默认7200秒 |
+
+使用 `--mode perf --measure-timer` 后，`bs_<BS>/rank_<rank>/bs_<BS>/timer_samples.json` 保存逐轮耗时（µs），rank 0 同目录下的 `timer_pair.json` 保存分位数和 P50 开销。开销按 `100 × (timer1 P50 / timer0 P50 − 1)` 计算。默认另存 ranks 0～7 的一次独立流水。`--no-timer` 可关闭该次导出。
 
 `balanced` 路由按全局 `[token, top-k]` 顺序轮转目标 rank，再轮转卡内 expert。
 精度使用相同路由生成 CPU Golden。修改算子或包内 Python 后，需要重新构建安装，

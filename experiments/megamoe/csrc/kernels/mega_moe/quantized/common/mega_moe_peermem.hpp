@@ -123,6 +123,15 @@ HOST_DEVICE bool UseDecodeRailRouting(const MegaMoeOptimizedTilingData* t)
            t->blockAivNum > CalcServerNum(t->epWorldSize);
 }
 
+// Shared by the host UB planner and device routing. All 96 * 8 indices fit in 11 bits.
+HOST_DEVICE bool UseMlgDecode(const MegaMoeOptimizedTilingData* t)
+{
+    return t->epWorldSize == 64U && t->aicNum == 32U && t->blockAivNum == 64U &&
+           t->h == 7168U && t->hiddenDim == 6144U && t->topK == 8U && t->sharedExpertNum == 1U &&
+           t->moeExpertPerRank == 9U && t->variableTokenCounts == 0U && t->bs == 96U &&
+           t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && UseDecodeRailRouting(t);
+}
+
 // Host buffer budgeting and device UB binding must use the same relay bound.
 HOST_DEVICE uint32_t CalcSendMaskExpertCapacity(const MegaMoeOptimizedTilingData* t, uint32_t routeCores)
 {

@@ -37,9 +37,9 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                                    std::move(shared_weight_scales2), std::move(out), std::move(activation_clamp),
                                    std::move(routed_table), std::move(shared_table), shared_is_nz);
     }
-    TORCH_CHECK(!activation_clamp.has_value() || (std::isfinite(*activation_clamp) && *activation_clamp > 0.0 &&
-                                                  *activation_clamp <= std::numeric_limits<float>::max()),
-                "activation_clamp must be None or finite positive FP32");
+    TORCH_CHECK(!activation_clamp.has_value() || (std::isfinite(*activation_clamp) && *activation_clamp != 0.0 &&
+                                                  std::abs(*activation_clamp) <= std::numeric_limits<float>::max()),
+                "encoded activation clamp must be finite nonzero FP32");
     TORCH_CHECK(use_optimized || (!requires_optimized_ && !activation_clamp.has_value() && !compute_replay_),
                 "The requested MegaMoE mode requires the optimized kernel");
     TORCH_CHECK(!local_buffer_.defined() || compute_replay_,
@@ -126,7 +126,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     int64_t shared_experts = 0;
     bool shared_weight_fp8 = false;
     if (has_shared) {
-        TORCH_CHECK(is_a8w4, "shared experts currently require A8W4 weights");
+        TORCH_CHECK(is_a8w4 || use_optimized, "A8W8 shared experts require the optimized kernel");
         CheckTensor(*shared_weight1, 3, "shared_weight1");
         CheckTensor(*shared_weight2, 3, "shared_weight2");
         CheckTensor(*shared_weight_scales1, 4, "shared_weight_scales1");
