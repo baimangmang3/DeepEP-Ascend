@@ -24,13 +24,13 @@ inline constexpr aclshmemx_udma_op_config_t MlgPutRO{1U, 0U, 0U, ACLSHMEMX_UDMA_
 
 #define TemplateMegaMoeA8W4WaveTypeClass                                                                    \
     typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode, \
-        bool FuseGateUp
-#define TemplateMegaMoeA8W4WaveTypeFunc XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, FuseGateUp
+        bool FuseGateUp, bool WithTimer
+#define TemplateMegaMoeA8W4WaveTypeFunc XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, FuseGateUp, WithTimer
 
 template <TemplateMegaMoeA8W4WaveTypeClass>
-class MegaMoeA8W4Wave : public MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode> {
+class MegaMoeA8W4Wave : public MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, WithTimer> {
 private:
-    using MegaMoeBase = MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode>;
+    using MegaMoeBase = MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, WithTimer>;
     friend MegaMoeBase;
 
 public:
