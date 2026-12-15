@@ -41,10 +41,31 @@ namespace MegaMoeOptimizedImpl {
 
 using namespace AscendC;
 
+// Static dispatch at the wave boundary. Existing helpers accept a device
+// timer pointer only when Enabled() is true. The fallback combine helper
+// accepts a base reference, so leave that view initialized as disabled too.
+struct UntracedWaveTimer : OptimizedAscendTimerDevice {
+    __aicore__ inline void Init(GM_ADDR) { OptimizedAscendTimerDevice::Init(nullptr); }
+    __aicore__ inline bool Enabled() const { return false; }
+    __aicore__ inline bool DynamicEnabled() const { return false; }
+    __aicore__ inline void Start(OptimizedAscendTimer::FixedTiming) {}
+    __aicore__ inline void End(OptimizedAscendTimer::FixedTiming) {}
+    __aicore__ inline void SetWave(int64_t) {}
+    __aicore__ inline void SetSlice(int, uint32_t, uint32_t) {}
+    __aicore__ inline void ClearSlice() {}
+    __aicore__ inline int64_t BeginSubmit() const { return 0; }
+    __aicore__ inline void EndSubmit(int64_t) {}
+    __aicore__ inline int BeginBoundary(OptimizedAscendTimer::DynamicTimingType) { return -1; }
+    __aicore__ inline void EndBoundary(OptimizedAscendTimer::DynamicTimingType, int) {}
+    __aicore__ inline void StartSpan(OptimizedAscendTimer::DynamicTimingType) {}
+    __aicore__ inline void EndSpan(OptimizedAscendTimer::DynamicTimingType) {}
+    __aicore__ inline void FlushDynamicCounts() {}
+};
+
 // 预留：XType OutputType TopkWeightsType Weight1Type
 #define TemplateMegaMoeTypeClass \
-    typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode
-#define TemplateMegaMoeTypeFunc XType, OutputType, TopkWeightsType, Weight1Type, QuantMode
+    typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode, bool WithTimer
+#define TemplateMegaMoeTypeFunc XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, WithTimer
 
 template <TemplateMegaMoeTypeClass>
 class MegaMoe {
@@ -201,7 +222,7 @@ protected:
     WaveCombineBufferConfig waveCombineBuffers_{};
     TokenUnpermuteScratch tokenUnpermuteScratch_;
     MegaMoeOptimizedImpl::ExceptionDumpEngine exceptionDump_;
-    OptimizedAscendTimerDevice timer_;
+    std::conditional_t<WithTimer, OptimizedAscendTimerDevice, UntracedWaveTimer> timer_;
     __gm__ MegaMoeOptimizedImpl::GmmLoopCount* gmmLoopCount_{nullptr};
 };
 

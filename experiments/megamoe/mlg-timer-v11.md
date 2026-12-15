@@ -10,3 +10,5 @@ The wave scheduler keeps the native DeepEP slot layout and adopts the passive ob
 | AIV_COMBINE_MTE_DRAIN | Existing Combine row-buffer drain |
 
 AIV_COMBINE_WAIT still records input dependencies. AIV_COMBINE_ISSUE includes the peer work it schedules. Do not add nested spans. No timing-only barriers, checkpoints or queue drains are required. Call `buf.allocate_timer(bs=bs)` with the current wheel. The host decoder accepts both historical 16- and 31-family traces and the new 35-family layout. The new format requires the matching device and host package. Timing off remains the benchmark reference.
+
+The A8W4 launcher follows eefa28a and selects an inactive compile-time timer for a null trace pointer. Trace-on and trace-off use the same scheduling and communication policy. The measured difference includes the cost of using the instrumented specialization.
