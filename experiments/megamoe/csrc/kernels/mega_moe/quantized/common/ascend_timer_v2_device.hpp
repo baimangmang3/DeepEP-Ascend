@@ -149,6 +149,26 @@ public:
     }
 
     // 旁路观察已有生命周期边界，不改变活动tile状态，不增加任何流水同步。
+    __aicore__ inline int64_t BeginSubmit() const
+    {
+        return DynamicEnabled() ? AscendC::GetSystemCycle() : 0;
+    }
+
+    // Record both timestamps after the native submit. A batch may cover multiple
+    // experts, so the enclosing slice cannot supply task coordinates for it.
+    __aicore__ inline void EndSubmit(int64_t start)
+    {
+        if (!DynamicEnabled()) return;
+        const int64_t end = AscendC::GetSystemCycle();
+        constexpr int type = OptimizedAscendTimer::AIV_COMBINE_URMA_SEND;
+        const int index = dynamicCounts_[type]++;
+        if (index >= OptimizedAscendTimer::MAX_DYNAMIC_ITER) return;
+        const int slot = DynamicTimingIndex(type, index);
+        WriteStart(slot, start);
+        WriteEnd(slot, end);
+        WriteWave(slot, waveId_);
+    }
+
     __aicore__ inline int BeginBoundary(OptimizedAscendTimer::DynamicTimingType type)
     {
         if (!DynamicEnabled()) {
