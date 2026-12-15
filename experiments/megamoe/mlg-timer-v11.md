@@ -4,7 +4,7 @@ The wave scheduler keeps the native DeepEP slot layout and adopts the passive ob
 
 | Event | Native boundary |
 | --- | --- |
-| AIV_COMBINE_URMA_SEND | A peer's descriptor construction in a routed slice, including deferred entries, or the final ordered marker submission |
+| AIV_COMBINE_URMA_SEND | SHMEM batch submission or final ordered marker submission. Deferred rows stay in the outer ISSUE span. A batch may cross experts, so only the submitting wave is tagged. |
 | AIV_COMBINE_CQE_WAIT | Existing SHMEM quiet for posted queues |
 | AIV_COMBINE_MTE_PREFIX | Direct publication of an epoch to a peer without a posted batch |
 | AIV_COMBINE_MTE_DRAIN | Existing Combine row-buffer drain |

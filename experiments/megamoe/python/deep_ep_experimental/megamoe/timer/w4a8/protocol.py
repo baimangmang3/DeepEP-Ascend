@@ -125,6 +125,9 @@ def task_metadata(raw, core_id, logical_index, layout=LAYOUT):
     dynamic_index = logical_index - len(FIXED_NAMES)
     if dynamic_index < 0:
         return {}
+    # One SHMEM batch may cross slices. Only the submitting wave is recorded.
+    if layout.names[dynamic_index // MAX_DYNAMIC_ITER] == "AIV_COMBINE_URMA_SEND":
+        return {}
     offset = layout.metadata_offset + (core_id * len(layout.names) * MAX_DYNAMIC_ITER + dynamic_index) * 2
     first, second = raw[offset : offset + 2]
     if first == second == 0:

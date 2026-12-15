@@ -128,3 +128,8 @@ def test_compact_events_uses_capture_stride(layout):
     raw[off], raw[off + 1] = 17, 23
     rows = compact_events(raw, 0)
     assert [(r["name"], r["start_cycle"], r["end_cycle"]) for r in rows] == [(name + "_0", 17, 23)]
+
+
+def test_cross_expert_submit_has_no_slice_identity():
+    family = p.DYNAMIC_NAMES.index("AIV_COMBINE_URMA_SEND")
+    assert p.task_metadata([], 2, len(p.FIXED_NAMES) + family * p.MAX_DYNAMIC_ITER) == {}
