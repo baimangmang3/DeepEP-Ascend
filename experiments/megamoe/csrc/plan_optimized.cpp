@@ -12,6 +12,8 @@
 #include <acl/acl.h>
 #include "check.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_tiling.hpp"
+#include "kernels/mega_moe/quantized/common/aiv1_async_events.hpp"
+#include "kernels/mega_moe/quantized/common/mega_moe_aiv1_ub_layout.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_schedule_policy.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_workspace.hpp"
@@ -97,6 +99,21 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.variableTokenCounts = variable_token_counts ? 1U : 0U;
     t.dispatchBufferConfig = quantized_buffers::DispatchConfig<MegaMoeOptimized::MegaMoeDispatchBufferConfig>(
         t, DispatchCopyBytes(t), platform.ub);
+    if (optimized::UseMlgDecode(&t)) {
+        // LoadMteExpertCounts stages padded source-major counts here. Preserve the
+        // epoch-checked words through dispatch so short routes need no scalar GM reload.
+        auto& cfg = t.dispatchBufferConfig;
+        const auto words = static_cast<int32_t>(world * optimized::CalcMteExpertCountRankStride(local_experts));
+        if (cfg.routeItemsPerBatch < words) {
+            const auto ub = optimized::MakeAiv1ResidentUbLayout(
+                h, world, local_experts, words, cfg.bufferCount, cfg.copyBufferBytes,
+                optimized::Aiv1AsyncEvents::CombineSlots);
+            if (ub.valid && ub.end <= platform.ub && ub.end <= 256U * 1024U) {
+                cfg.routeItemsPerBatch = words;
+                cfg.routeBatchCount = static_cast<int32_t>(CeilDiv(max_tokens, static_cast<uint32_t>(words)));
+            }
+        }
+    }
     const optimized::WorkspaceInfo layout(nullptr, &t);
     SetSendMaskConfigs(t, layout.flagResetElementCount, platform.ub);
     quantized_buffers::SetUnpermuteConfigs<MegaMoeOptimized::MegaMoeUnpermuteBufferConfig>(t, platform.ub);
