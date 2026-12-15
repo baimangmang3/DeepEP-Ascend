@@ -94,3 +94,15 @@ def test_truncated_and_overflow_rejected(raw_file):
 def test_sync_alignment_is_explicit_and_requires_anchor():
     with pytest.raises(ValueError, match="missing"):
         synchronized_rank_bases({0: [{"name": "AIC_GMM1", "start_cycle": 100, "end_cycle": 200}]})
+
+
+def test_native_combine_and_historical_layouts():
+    assert p.LAYOUT.names[-4:] == (
+        "AIV_COMBINE_URMA_SEND", "AIV_COMBINE_CQE_WAIT",
+        "AIV_COMBINE_MTE_PREFIX", "AIV_COMBINE_MTE_DRAIN",
+    )
+    for n, layout in ((16, p.LEGACY_LAYOUT), (31, p.PRE_V11_LAYOUT), (35, p.LAYOUT)):
+        assert p.layout_for_size(layout.total) is layout
+        assert layout.names == tuple(p.DYNAMIC_NAMES[:n])
+    with pytest.raises(ValueError, match="Invalid W4A8 timer size"):
+        p.layout_for_size(p.PRE_V11_LAYOUT.total + 1)
