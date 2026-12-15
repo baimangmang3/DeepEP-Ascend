@@ -12,8 +12,11 @@
 
 namespace py = pybind11;
 
+void bind_pod_mlg(py::module_&);
+
 PYBIND11_MODULE(_C, module)
 {
+    bind_pod_mlg(module);
     module.attr("api_protocol") = 9;
     module.attr("quantized_enabled") = true;
     module.attr("jit_enabled") = true;

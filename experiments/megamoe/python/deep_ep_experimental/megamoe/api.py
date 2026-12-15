@@ -130,6 +130,9 @@ class SymmBuffer:
         if not isinstance(group, (StoreGroup, dist.ProcessGroup)):
             raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
+        from . import pod_mlg
+
+        self._pod_mlg = pod_mlg.enabled()
         bf16 = mma_type == "bf16xbf16"
         session_backend = "mte"
         mte_capable = True
@@ -194,6 +197,13 @@ class SymmBuffer:
                     num_shared_experts,
                 )
                 urma_capable = session_backend == "urma"
+            if self._pod_mlg:
+                if ((size, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+                     num_shared_experts, mma_type, activation) !=
+                        (64, 576, 96, 8, 7168, 3072, 1, "fp8xfp4", "swiglu_soft_clamp")
+                        or variable_token_counts or need_grad):
+                    raise ValueError("DEEPEP_MEGAMOE_POD_MLG=1 requires the EP64 BS96 MLG decode shape")
+                session_backend, urma_capable = "mte", False
             if bf16 and num_shared_experts:
                 raise ValueError("Shared experts require quantized inference")
             if mma_type == "fp8xfp8" and num_shared_experts > 1:
@@ -246,13 +256,16 @@ class SymmBuffer:
             route_weight_before_quant,
             variable_token_counts,
             session_backend,
+            self._pod_mlg,
         )
         collective_check(group, "configuration", error, config)
         ext = _extension()
         mte_symm_bytes = 0
         urma_symm_bytes = 0
         mte_max_tokens = num_max_tokens_per_rank
-        if bf16:
+        if self._pod_mlg:
+            capacity = int(ext.pod_mlg_bytes)
+        elif bf16:
             if not getattr(ext, "bf16_enabled", False):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
             capacity = int(
@@ -338,7 +351,7 @@ class SymmBuffer:
         error = None
         try:
             self.allocate_inputs()
-            if not bf16 and not urma_capable and hasattr(ext, "max_workspace_bytes"):
+            if not self._pod_mlg and not bf16 and not urma_capable and hasattr(ext, "max_workspace_bytes"):
                 ws_bytes = int(
                     ext.max_workspace_bytes(
                         hidden,
@@ -366,7 +379,7 @@ class SymmBuffer:
         if session_backend != "mte":
             runtime_kwargs["backend"] = session_backend
         # Keep the MTE plan and request dedicated UDMA queues only for MLG decode.
-        if (size == 64 and num_max_tokens_per_rank == 96 and hidden == 7168 and intermediate_hidden == 3072
+        if (not self._pod_mlg and size == 64 and num_max_tokens_per_rank == 96 and hidden == 7168 and intermediate_hidden == 3072
                 and num_topk == 8 and num_experts == 576 and num_shared_experts == 1
                 and mma_type == "fp8xfp4" and not variable_token_counts and not need_grad
                 and activation == "swiglu_soft_clamp" and session_backend == "mte"):
@@ -376,7 +389,15 @@ class SymmBuffer:
                     and os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") in ("", "dedicated")):
                 runtime_kwargs["backend"] = "urma"
         self._runtime = _MegaRuntime(group, capacity, timeout, **runtime_kwargs)
-        if bf16:
+        if self._pod_mlg:
+            try:
+                address = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
+                pod_mlg.initialize(self, ext, address)
+                self.route_weight_before_quant = True
+            except Exception:
+                self._runtime.close()
+                raise
+        elif bf16:
             self._runtime.barrier()
 
     def allocate_inputs(self):
@@ -555,7 +576,11 @@ class SymmBuffer:
                 integer("BS", bs, 1, self.num_max_tokens_per_rank)
             except Exception as failure:
                 error = str(failure)
+            if self._pod_mlg and bs != 96:
+                error = "POD MLG requires BS96"
             collective_check(self.group, "prepare", error, None if self.variable_token_counts else bs)
+            if self._pod_mlg:
+                return self
             try:
                 runtime = self._runtime
                 if self.mma_type == "bf16xbf16":
@@ -602,6 +627,8 @@ class SymmBuffer:
                 raise RuntimeError("Compute replay requires a quantized plan and a priming forward")
             if self._stream_is_capturing():
                 raise RuntimeError("Compute replay cannot be enabled during graph capture")
+            if self._pod_mlg:
+                raise NotImplementedError("POD MLG supports full forward only")
             self._plan.enable_compute_replay()
 
     def disable_compute_replay(self):
@@ -610,11 +637,15 @@ class SymmBuffer:
             self._runtime.ensure_alive()
             if self.mma_type == "bf16xbf16" or self._plan is None:
                 raise RuntimeError("Compute replay requires a prepared quantized plan")
+            if self._pod_mlg:
+                return
             self._plan.disable_compute_replay()
 
     @property
     def workspace_bytes(self) -> int:
         """Prepared local scratch only; excludes symmetric heap, inputs and weights."""
+        if self._pod_mlg:
+            return 0  # All scratch storage is in symmetric_buffer_bytes.
         return self._plan.workspace_bytes if self._plan is not None else 0
 
     @property
@@ -623,6 +654,8 @@ class SymmBuffer:
 
     @property
     def last_launched_backend(self) -> str:
+        if getattr(self, "_mlg_launched", False):
+            return "pod_mlg_shmem"
         if self._plan is None or not hasattr(self._plan, "last_launched_backend"):
             return ""
         return self._plan.last_launched_backend
@@ -639,6 +672,10 @@ class SymmBuffer:
         if not self.timer_enabled:
             raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")
         ext = _extension()
+        if self._pod_mlg:
+            if bs not in (None, 96):
+                raise ValueError("MLG timer requires BS96")
+            return torch.zeros(ext.pod_mlg_timer_numel, dtype=torch.int64, device=self._device)
         if hasattr(ext, "allocate_timer"):
             from .backend import select_call_backend
 
@@ -738,6 +775,8 @@ class SymmBuffer:
             if hasattr(self, "_graph_plans"):
                 self._graph_plans.clear()
             self._runtime.close()
+            self._mlg_inputs = None
+            self._mlg_launched = False
             self._shared_workspace = None
             self._mte_context = None
             self.x = self.x_sf = self.topk_idx = self.topk_weights = None
@@ -975,6 +1014,11 @@ def transform_weights_for_mega_moe(
         raise ValueError("Tiled layout requires routed weights with N divisible by 256")
     legacy_fused = legacy_batch_size <= 256
 
+    from . import pod_mlg
+
+    use_mlg = pod_mlg.enabled()
+    if use_mlg and (layout != "auto" or activation != "swiglu_soft_clamp"):
+        raise ValueError("POD MLG requires layout='auto' and swiglu_soft_clamp")
     transformed = []
     for name, value in (("l1_weights", l1_weights), ("l2_weights", l2_weights)):
         weight, scale = _pair(value, name)
@@ -1001,6 +1045,9 @@ def transform_weights_for_mega_moe(
         if scale.dtype != torch.float8_e8m0fnu or tuple(scale.shape) != expected:
             raise ValueError(f"{name}: expected E8M0 scales {expected} or raw packed int32 [E,N,K/128]")
         scale = scale.contiguous()
+        if use_mlg:
+            transformed.append(pod_mlg.pack(weight, scale, shared, name == "l1_weights"))
+            continue
         if weight.dtype == torch.uint8:
             if not shared:
                 is_gmm1 = name == "l1_weights"
@@ -1061,6 +1108,8 @@ def transform_weights_for_mega_moe(
             weight = torch_npu.npu_format_cast(weight, 29)
             _check_shared_fp8_weight_format(weight, name)
         transformed.append((weight, scale))
+    if use_mlg:
+        return tuple(transformed)
     if shared and transformed[0][0].dtype != transformed[1][0].dtype:
         raise TypeError("Shared L1 and L2 weights must use the same dtype")
     if squeeze_2d_shared:
@@ -1136,6 +1185,14 @@ def _run(
         activation_clamp = float(activation_clamp)
     if soft_clamp and activation_clamp is None:
         raise ValueError("swiglu_soft_clamp requires activation_clamp")
+    if getattr(sym_buffer, "_pod_mlg", False):
+        from . import pod_mlg
+
+        if not soft_clamp or out is None:
+            raise ValueError("Use fp8_fp4_mega_moe with swiglu_soft_clamp and a BF16 output")
+        return pod_mlg.forward(sym_buffer, x, topk_idx, topk_weights,
+                               (l1_weights, l2_weights, shared_l1_weights, shared_l2_weights),
+                               out, cumulative_stats, activation_clamp, timer)
     # The private tiling scalar encodes soft bounds by sign, leaving the device ABI unchanged.
     encoded_clamp = -activation_clamp if soft_clamp else activation_clamp
     from .backend import select_call_backend
@@ -1484,7 +1541,8 @@ def fp8_fp4_mega_moe(
     Positional parameters follow DeepGEMM. Ascend-only keyword extensions:
     x is optional BF16 [BS,H] (quantized internally, NOT BF16 GEMM);
     timer is a fresh buffer.allocate_timer() for a separate diagnostic call.
-    Routed weights are applied after GMM2; see README numerical compatibility.
+    Standard DeepEP applies routing weights after GMM2. The opt-in POD MLG
+    decode kernel weights activations before quantization, as in POD.
     """
     if recipe != (1, 1, 32) or activation not in ("swiglu", "swiglu_soft_clamp") or fast_math is not True:
         raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU and default math only")

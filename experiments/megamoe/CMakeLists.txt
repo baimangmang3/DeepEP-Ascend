@@ -101,6 +101,17 @@ add_custom_command(OUTPUT "${optimized_object}"
     DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${optimized_object}")
 
+# POD-style decode uses the native Ascend C API, isolated from the legacy tensor API.
+set(mlg_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/pod_mlg/launch.cpp")
+set(mlg_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_pod_mlg.o")
+add_custom_command(OUTPUT "${mlg_object}"
+    COMMAND "${BISHENG}" -O2 -std=c++17 -fPIC -xasc --npu-arch=dav-3510
+        --cce-auto-infer-kernel-type=false --cce-auto-sync=off
+        "$<$<BOOL:${DEEPEP_MEGAMOE_TIMER}>:-DDEEPEP_MEGAMOE_TIMER=1>"
+        -c "${mlg_entry}" -o "${mlg_object}"
+    DEPENDS "${mlg_entry}" ${megamoe_headers} COMMAND_EXPAND_LISTS VERBATIM)
+list(APPEND megamoe_objects "${mlg_object}")
+
 set(kernel_library "${CMAKE_CURRENT_BINARY_DIR}/libmegamoe_kernel.so")
 add_custom_command(OUTPUT "${kernel_library}"
     COMMAND "${BISHENG}" -shared --cce-fatobj-link ${megamoe_objects}
@@ -143,7 +154,7 @@ endif()
 string(SHA256 DEEPEP_MEGAMOE_JIT_SIGNATURE "${_mega_jit_identity}")
 message(STATUS "MegaMoE URMA runtime kernel source identity: ${DEEPEP_MEGAMOE_JIT_SIGNATURE}")
 
-pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/plan_quantized.cpp csrc/plan_optimized.cpp csrc/plan_urma.cpp
+pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/plan_pod_mlg.cpp csrc/plan_quantized.cpp csrc/plan_optimized.cpp csrc/plan_urma.cpp
     csrc/plan_bf16.cpp csrc/jit/mega_moe_jit.cpp csrc/forward.cpp csrc/backward.cpp)
 set_target_properties(megamoe_ext PROPERTIES OUTPUT_NAME _C CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
     INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
