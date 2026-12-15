@@ -1131,11 +1131,14 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
                 // Prefetch independent weights before waiting for activations
                 if (k_idx == 0 and (not is_shared or not is_linear1)) {
-                    TimerScope<kTimer> trace(timer, is_linear1 ? AIC_GMM1_WAIT : AIC_GMM2_WAIT);
+                    const auto wait_type = is_linear1 ? AIC_GMM1_WAIT : AIC_GMM2_WAIT;
+                    const auto wait_index = timer.begin(wait_type);
                     comm::wait_for_block<kWorkspace>(buffer, rank_idx,
                                                      is_linear1 ? layout::kDispatched : layout::kLinear1Ready,
                                                      (is_shared ? 0 : num_shared_m_blocks) + pool_block_idx,
                                                      is_linear1 ? kNumAICores : num_linear1_n_blocks);
+                    timer.finish(wait_type, wait_index);
+                    timer.observe_tag(wait_type, wait_index, pool_block_idx, is_shared);
                 }
                 if (k_idx == 0)
                     gemm_trace = timer.begin(gemm_event);
@@ -1416,11 +1419,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Spans can cross scheduler turns. Only the final store of the unit needs a fence.
     int64_t dispatch_start = 0, swiglu_start = 0, combine_start = 0;
     uint32_t dispatch_rows = 0, dispatch_pairs = 0, combine_rows = 0;
-    bool combine_has_urma = false;
-    const auto wait_for_stores = []() __aicore__ {
-        notify<PIPE_MTE3, PIPE_S>(kCommDone);
-        wait<PIPE_MTE3, PIPE_S>(kCommDone);
-    };
     const auto next_src_row = [&](uint32_t current) __aicore__ {
         const uint32_t next = current + pull.src_m_step;
         return next < pull.src_count ? next : next - pull.src_count;
@@ -1485,6 +1483,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
 
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
+            if constexpr (kTimer)
+                if (dispatch_rows == 0)
+                    dispatch_start = asc_get_system_cycle();
             const uint32_t m_idx_in_block = pull.m_idx_in_block;
             pull.m_idx_in_block += kNumAICores;
             const uint32_t stage_idx = pull.stage_idx;
@@ -1562,8 +1563,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             pull.stage_idx = (stage_idx + rows) % kNumPullStages;
             constexpr uint32_t sf_bytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
             if constexpr (kTimer) {
-                if (dispatch_rows == 0)
-                    dispatch_start = asc_get_system_cycle();
                 dispatch_rows += rows;
                 dispatch_pairs += rows == 2;
             }
@@ -1616,7 +1615,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
             if constexpr (kTimer) {
                 if (dispatch_rows != 0) {
-                    wait_for_stores();
                     timer.complete(AIV_DISPATCH_BLOCK, dispatch_start, pull.pool_block_idx, dispatch_rows,
                                    0, v4_mixed ? v4_pass : 0, dispatch_pairs);
                     dispatch_rows = dispatch_pairs = 0;
@@ -1694,21 +1692,19 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                                         kConfig.get_num_linear2_n_blocks()))
                 return;
 
-            if (epi.m_idx_in_block == 0)
+            if (epi.m_idx_in_block == 0) {
+                if constexpr (kTimer)
+                    swiglu_start = asc_get_system_cycle();
                 epi.valid_m = is_shared ? min(num_tokens - pool_block_idx * BLOCK_M, BLOCK_M) :
                     epi.expert.advance_to(buffer, pool_block_idx);
+            }
             const uint32_t stage_idx = epi.m_idx_in_block / STORE_BLOCK_M;
             const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
             const uint32_t stage_valid_m = min(STORE_BLOCK_M, epi.valid_m - stage_m_begin);
-            // One tile can span multiple STORE_BLOCK_M stages. Start at its first payload issue.
             if (not is_shared) {
                 const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
                     buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M + stage_m_begin);
                 wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
-                if constexpr (kTimer) {
-                    if (stage_idx == 0)
-                        swiglu_start = asc_get_system_cycle();
-                }
                 copy_gm_to_ub(ub_route_weights.ptr(), route_weights, 1, stage_valid_m,
                               stage_valid_m * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
                 notify<PIPE_MTE2, PIPE_V>(kTopkFull);
@@ -1722,10 +1718,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const auto ub_output = reinterpret_cast<__ubuf__ float8_e4m3_t*>(ub_input);
             const auto ub_output_sf_ptr = ub_output_sf[stage_idx].ptr();
             if (is_shared) {
-                if constexpr (kTimer) {
-                    if (stage_idx == 0)
-                        swiglu_start = asc_get_system_cycle();
-                }
                 vf_swiglu_quant<false, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
             } else {
                 vf_swiglu_quant<true, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, ub_route_weights.ptr(), stage_valid_m, activation_clamp);
@@ -1757,11 +1749,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
             if (epi.m_idx_in_block != epi.valid_m)
                 return;
-            if constexpr (kTimer) {
-                wait_for_stores();
-                timer.complete(is_shared ? AIV_SHARED_SWIGLU_TILE : AIV_SWIGLU_TILE,
-                               swiglu_start, pool_block_idx, epi.valid_m, n_block_idx);
-            }
             epi.m_idx_in_block = 0;
         }
 
@@ -1770,6 +1757,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         // Shared Linear2 counts each active core once in slot 0
         if (is_linear1) {
             publish_block_progress(layout::kLinear1Ready, (is_shared ? 0 : num_shared_m_blocks) + pool_block_idx);
+            if constexpr (kTimer)
+                timer.complete(is_shared ? AIV_SHARED_SWIGLU_TILE : AIV_SWIGLU_TILE,
+                               swiglu_start, pool_block_idx, epi.valid_m, epi.task_idx % num_n_blocks);
         } else if (not is_shared) {
             publish_block_progress(layout::kLinear2Ready, num_shared_m_blocks + pool_block_idx);
         } else {
@@ -1792,10 +1782,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t issued[2]{};
     };
     CombinePushState push{.expert = {.rank_idx = rank_idx}};
+    // Observe native completions only. Never submit a checkpoint for tracing.
+    const auto quiet_peer = [&](uint32_t peer) __aicore__ {
+        const auto trace = timer.begin(AIV_COMBINE_CQE_WAIT);
+        aclshmemx_udma_qp_quiet(peer, 0U);
+        timer.finish(AIV_COMBINE_CQE_WAIT, trace);
+    };
     const auto quiet_sends = [&]() __aicore__ {
         for (uint32_t bank = 0; bank < 2; ++bank) {
             if (push.issued[bank]) {
-                aclshmemx_udma_qp_quiet(core_idx + bank * kNumAICores, 0U);
+                quiet_peer(core_idx + bank * kNumAICores);
                 push.issued[bank] = 0;
             }
         }
@@ -1814,8 +1810,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             buffer, push.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
         const bool compact = push.expert.num_expert_m_blocks == 1;
         constexpr uint32_t bytes = kConfig.hidden * sizeof(bfloat16_t);
-        if constexpr (kTimer)
-            combine_start = asc_get_system_cycle();
         for (uint32_t bank = 0; bank < 2; ++bank) {
             const uint32_t peer = core_idx + bank * kNumAICores;
             // Single-block experts store a reverse row index in source-slot order.
@@ -1830,23 +1824,24 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const auto src = src_block + row * kConfig.hidden;
                 const auto dst = kWorkspace.combine_input.get_ptr(buffer,
                     active_bank_elems + static_cast<uint64_t>(tag & 0x00ffffffu) * kConfig.hidden);
-                if constexpr (kTimer)
-                    ++combine_rows;
                 if (peer != rank_idx) {
                     // Both addresses are local symmetric-window addresses. SHMEM
                     // translates the destination. PIPE_S does not consume UB events.
+                    const auto trace = timer.begin(AIV_COMBINE_URMA_SEND);
                     aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_S, kMlgPut>(
                         reinterpret_cast<__gm__ uint8_t*>(dst), reinterpret_cast<__gm__ uint8_t*>(src),
                         nullptr, bytes, peer, 0U, 0U);
-                    if constexpr (kTimer)
-                        combine_has_urma = true;
+                    timer.finish(AIV_COMBINE_URMA_SEND, trace);
                     // Bound outstanding WQEs even when all tokens hit one expert.
                     if (++push.issued[bank] == 32) {
-                        aclshmemx_udma_qp_quiet(peer, 0U);
+                        quiet_peer(peer);
                         push.issued[bank] = 0;
                     }
                     continue;
                 }
+                if constexpr (kTimer)
+                    if (combine_rows++ == 0)
+                        combine_start = asc_get_system_cycle();
                 // Self has no peer queue. Keep the local GM copy on the existing UB stages.
                 const uint32_t stage = push.stage_idx;
                 if (++push.stage_idx == num_push_stages)
@@ -1862,10 +1857,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         if constexpr (kTimer) {
             if (combine_rows) {
-                wait_for_stores();
-                timer.complete(AIV_COMBINE_BLOCK, combine_start, block, combine_rows, 0, 0, 0, combine_has_urma);
+                timer.complete(AIV_COMBINE_BLOCK, combine_start, block, combine_rows);
                 combine_rows = 0;
-                combine_has_urma = false;
             }
         }
         ++push.pool_block_idx;
@@ -1890,10 +1883,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 buffer, layout::kCombineSent, num_shared_m_blocks + pool_block_end - 1, kNumAICores))
             return;
 
+        const auto prefix = timer.begin(AIV_COMBINE_MTE_PREFIX);
         published_prefix = pool_block_end == num_routed_m_blocks ? ~uint64_t{0} : pool_block_end;
         asc_sync_data_barrier(DSB_DDR);
         for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
             asc_store_dev(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.get_ptr(buffer, rank_idx), (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()), published_prefix);
+        timer.finish(AIV_COMBINE_MTE_PREFIX, prefix);
+        timer.observe_tag(AIV_COMBINE_MTE_PREFIX, prefix, pool_block_end);
     };
 
     uint32_t sched_poll = MAX_DYNAMIC_ITER;
@@ -2059,8 +2055,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (epi.phase == sched::BlockPhase::kNone)
             advance_epilogue(true);
         // Drain this AIV1's own MTE3 stores (pulls, SwiGLU, combine pushes) before combine_reduce reuses UB.
+        const auto drain = timer.begin(AIV_COMBINE_MTE_DRAIN);
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
+        timer.finish(AIV_COMBINE_MTE_DRAIN, drain);
     } else if constexpr (kLowLatency) {
         if constexpr (not kRMSNorm)
             notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, false, rmsnorm_type>()>(kReduceEmpty);
