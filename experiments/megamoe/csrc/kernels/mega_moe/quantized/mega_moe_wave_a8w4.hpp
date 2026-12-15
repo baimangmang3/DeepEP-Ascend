@@ -64,12 +64,16 @@ public:
                 if ((postedPeers_ >> bank) & 1U) {
                     // SHMEM SO on QP 0 orders all prior RO writes to this peer.
                     // Flush the last partial batch with the ordered epoch marker.
+                    const int markerSend = timer_.BeginBoundary(OptimizedAscendTimer::AIV_COMBINE_URMA_SEND);
                     aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_SO>(
                         reinterpret_cast<__gm__ uint8_t*>(signal), reinterpret_cast<__gm__ uint8_t*>(marker),
                         PeerScratch(bank), sizeof(int32_t), peer, 0U, 4U, aclshmemx_submit_t(peerBatch_[bank]));
+                    timer_.EndBoundary(OptimizedAscendTimer::AIV_COMBINE_URMA_SEND, markerSend);
                 } else {
                     // Local MTE writes have been drained; empty peers still need a handshake.
+                    const int prefix = timer_.BeginBoundary(OptimizedAscendTimer::AIV_COMBINE_MTE_PREFIX);
                     WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(g_winRankAddr_[peer]) + offset, next);
+                    timer_.EndBoundary(OptimizedAscendTimer::AIV_COMBINE_MTE_PREFIX, prefix);
                 }
             }
         }
@@ -80,13 +84,13 @@ public:
     {
 #if ACLSHMEM_UDMA_SUPPORTED
         if constexpr (g_coreType == AIV) {
-            if (!this->dualQuiet_ || GetSubBlockIdx() != 1U) return;
-            timer_.StartSpan(OptimizedAscendTimer::AIV_COMBINE_WAIT);
+            if (!this->dualQuiet_ || GetSubBlockIdx() != 1U || !postedPeers_) return;
+            const int cq = timer_.BeginBoundary(OptimizedAscendTimer::AIV_COMBINE_CQE_WAIT);
             for (uint32_t bank = 0U; bank < 2U; ++bank) {
                 if ((postedPeers_ >> bank) & 1U)
                     aclshmemx_udma_qp_quiet(gmmExecutionConfig_.blockJob.jobIndex + 32U * bank, 0U);
             }
-            timer_.EndSpan(OptimizedAscendTimer::AIV_COMBINE_WAIT);
+            timer_.EndBoundary(OptimizedAscendTimer::AIV_COMBINE_CQE_WAIT, cq);
         }
 #endif
     }
@@ -223,6 +227,8 @@ private:
             // A dedicated descriptor window per QP allows batching across expert boundaries.
             auto& batch = peerBatch_[bank];
             auto ub = PeerScratch(bank);
+            // Observe the native per-peer batch, including deferred WQEs. No trace-only submit.
+            const int send = timer_.BeginBoundary(OptimizedAscendTimer::AIV_COMBINE_URMA_SEND);
             for (uint32_t row = a; row < b; ++row) {
                 auto ptr = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.metaInfoPtr) +
                     static_cast<uint64_t>(row) * META_INFO_SIZE;
@@ -241,6 +247,7 @@ private:
                 }
             }
             postedPeers_ |= 1U << bank;
+            timer_.EndBoundary(OptimizedAscendTimer::AIV_COMBINE_URMA_SEND, send);
         }
         timer_.ClearSlice();
     }
@@ -756,15 +763,17 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 #if ACLSHMEM_UDMA_SUPPORTED
     if (postedPeers_ && !this->dualQuiet_) {
         // Time the two QP drains without moving any completion boundary.
-        timer_.StartSpan(OptimizedAscendTimer::AIV_COMBINE_WAIT);
+        const int cq = timer_.BeginBoundary(OptimizedAscendTimer::AIV_COMBINE_CQE_WAIT);
         for (uint32_t bank = 0U; bank < 2U; ++bank) {
             if ((postedPeers_ >> bank) & 1U)
                 aclshmemx_udma_qp_quiet(gmmExecutionConfig_.blockJob.jobIndex + 32U * bank, 0U);
         }
-        timer_.EndSpan(OptimizedAscendTimer::AIV_COMBINE_WAIT);
+        timer_.EndBoundary(OptimizedAscendTimer::AIV_COMBINE_CQE_WAIT, cq);
     }
 #endif
+    const int drain = timer_.BeginBoundary(OptimizedAscendTimer::AIV_COMBINE_MTE_DRAIN);
     DrainCombineRowBuffers(combineRowSequence_, waveCombineBuffers_.rowBufferCount, waveCombineBuffers_.eventBase);
+    timer_.EndBoundary(OptimizedAscendTimer::AIV_COMBINE_MTE_DRAIN, drain);
     timer_.ClearSlice();
     timer_.SetWave(OptimizedAscendTimer::NO_WAVE);
 }
