@@ -2058,7 +2058,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             advance_epilogue(true);
         if (epi.phase == sched::BlockPhase::kNone)
             advance_epilogue(true);
-        quiet_sends();
         // Drain this AIV1's own MTE3 stores (pulls, SwiGLU, combine pushes) before combine_reduce reuses UB.
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
@@ -2082,6 +2081,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         return epi.phase == sched::BlockPhase::kDone;
     });
+    // PIPE_S posted all remote rows. Their source is the GM output ring,
+    // not the reduction UB. Retire before cleanup releases that ring.
+    quiet_sends();
     if constexpr (kSentinel)
         asc_sync_data_barrier(DSB_DDR);
 }
