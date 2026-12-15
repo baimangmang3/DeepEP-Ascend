@@ -13,21 +13,20 @@ from .trace_parser import event_family, merge_intervals
 
 def compact_events(raw, rank):
     """Read only written slots; no wide CSV, task metadata or trace JSON is needed."""
-    if len(raw) != p.TOTAL_BUFFER_SIZE:
-        raise ValueError(f"rank={rank}: timer size differs from the installed protocol")
+    layout = p.layout_for_size(len(raw))
     events = []
     for core in range(p.N_CORE_COUNT):
         group, core_type, sub = core_info(core)
         names = [(name, index) for index, name in enumerate(p.FIXED_NAMES)]
-        for family, name in enumerate(p.DYNAMIC_NAMES):
-            count = int(raw[p.N_TIMING_COUNTER + core * p.DYNAMIC_ITER_PER_CORE + family])
+        for family, name in enumerate(layout.names):
+            count = int(raw[layout.timing_counters + core * layout.dynamic_iter_per_core + family])
             if not 0 <= count <= p.MAX_DYNAMIC_ITER:
                 raise ValueError(f"rank={rank} core={core} {name}: invalid timer count={count}")
             names.extend(
                 (f"{name}_{slot}", len(p.FIXED_NAMES) + family * p.MAX_DYNAMIC_ITER + slot) for slot in range(count)
             )
         for name, slot in names:
-            offset = core * p.COUNTERS_PER_CORE + slot * 2
+            offset = core * layout.counters_per_core + slot * 2
             start, end = int(raw[offset]), int(raw[offset + 1])
             validate_event_lane(name, core, core_type, start, end)
             if end > start > 0 and name != "KERNEL_TIMING" and "WAIT" not in name:
