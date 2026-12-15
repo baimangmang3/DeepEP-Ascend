@@ -250,6 +250,29 @@ private:
     __gm__ int32_t* activationReadyFlag_ = nullptr;
     bool activationPending_ = false;
     __aicore__ inline bool RetireActivation();
+
+    static constexpr uint32_t ReadyWords = Aiv1ResidentUbLayout::ReadyDeltaBytes / sizeof(int32_t);
+    static_assert(ReadyWords == 8U && ReadyWords <= INT_CACHELINE);
+    __aicore__ inline AscendC::LocalTensor<int32_t> ReadyDelta() const
+    {
+        return AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECCALC,
+                                             Aiv1ResidentUbLayout::ActivationBytes, ReadyWords);
+    }
+
+    __aicore__ inline void PublishActivationOnMte3(__gm__ int32_t* flag)
+    {
+        if (flag == nullptr) return;
+        // Both quantized payload and scale are stored by the same MTE3 pipe.
+        // Serialize the progress add behind them, without stalling Scalar.
+        AscendC::GlobalTensor<int32_t> dst;
+        dst.SetGlobalBuffer(flag, ReadyWords);
+        auto delta = ReadyDelta();
+        asc_sync_data_barrier(DSB_DDR);
+        asc_sync_pipe(PIPE_MTE3);
+        AscendC::SetAtomicAdd<int32_t>();
+        AscendC::DataCopy(dst, delta, ReadyWords);
+        AscendC::SetAtomicNone();
+    }
     // AIV1 retains the checked prefix for the entire launch. Use the
     // same capped expert ends as the GM count table consumed by AIC/AIV0.
     __aicore__ inline ExpertTokenRange PlanAivRange(uint32_t capacity, uint32_t& used, ExpertTokenPosition pos)
@@ -515,8 +538,14 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
                                                           QuantScaleOutType, GMM1_TILE_M, FuseGateUp>(
         epilogueOp_, expertContext.problemShape, addr, gmmExecutionConfig_.blockJob, cursor.nextTile,
         static_cast<uint32_t>(begin.globalTokenIndex), OptimizedAscendTimer::AIV_SWIGLU_ISSUE, true);
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(static_cast<TEventID>(Aiv1AsyncEvents::ActivationDone));
-    activationPending_ = true;
+    if (MlgDecode()) {
+        const int boundary = timer_.BeginBoundary(OptimizedAscendTimer::AIV_SWIGLU_SYNC);
+        PublishActivationOnMte3(activationReadyFlag_);
+        timer_.EndBoundary(OptimizedAscendTimer::AIV_SWIGLU_SYNC, boundary);
+    } else {
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(static_cast<TEventID>(Aiv1AsyncEvents::ActivationDone));
+        activationPending_ = true;
+    }
     timer_.ClearSlice();
     if constexpr (ASYNC_GMM1) {
         // 归还事件槽；输出GM独立寻址不复用，SwiGLU的读入/量化/写出均保持原依赖。
@@ -636,6 +665,11 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 #if ACLSHMEM_UDMA_SUPPORTED
     peerPut_ = this->peerExport_;
 #endif
+    if (MlgDecode()) {
+        auto delta = ReadyDelta();
+        for (uint32_t i = 0; i < ReadyWords; ++i) delta.SetValue(i, i == 0U ? 1 : 0);
+        asc_sync_data_barrier(DSB_UB);
+    }
     ExpertTokenPosition dispatch{};
     if (computeReplay_) {
         dispatch.expertIdx = commonConfig_.moeExpertPerRank;
@@ -711,6 +745,11 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         }
     }
     // 生命周期的唯一收尾。先前slice的ready已发布；不重置仍在飞行的cursor或复用事件。
+    if (MlgDecode()) {
+        // Consume the last progress store before another phase can reuse its UB.
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(static_cast<TEventID>(Aiv1AsyncEvents::ActivationDone));
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(static_cast<TEventID>(Aiv1AsyncEvents::ActivationDone));
+    }
     Aiv1ActivationUb::Finish();
     DrainDispatchCopyBuffers<ActivationType, QuantScaleOutType, false>(tokenDispatchConfig_, params_,
                                                                        tokenDispatchScratch_, dispatchAsync_.progress);
