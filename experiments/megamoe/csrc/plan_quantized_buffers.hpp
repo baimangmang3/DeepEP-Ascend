@@ -45,11 +45,13 @@ Config DispatchConfig(const Tiling& t, uint32_t copy_bytes, uint32_t ub)
 }
 
 template <typename Config, typename Tiling>
-Config SendMaskConfig(const Tiling& t, uint32_t fixed, uint32_t owned_experts, uint32_t ub)
+Config SendMaskConfig(const Tiling& t, uint32_t fixed, uint32_t owned_experts, uint32_t ub,
+                      uint32_t compact_items = 0U)
 {
     Config c{};
     const uint64_t total = static_cast<uint64_t>(t.numMaxTokensPerRank) * t.topK;
-    const uint64_t aligned = AlignUp(total, uint64_t{256});
+    // Keep the actual payload and batch count independent of temporary route capacity.
+    const uint64_t aligned = AlignUp(std::max<uint64_t>(total, compact_items), uint64_t{256});
     c.routeItemsPerBatch = static_cast<int32_t>(std::min<uint64_t>(aligned, BASE_SEND_ROUTE_ITEMS_PER_BATCH));
     c.routeBatchCount = static_cast<int32_t>(CeilDiv(total, static_cast<uint64_t>(c.routeItemsPerBatch)));
     auto route_slot_bytes = [&](uint32_t route_items) {
