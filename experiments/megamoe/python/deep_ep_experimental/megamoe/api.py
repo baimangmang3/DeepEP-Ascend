@@ -203,7 +203,11 @@ class SymmBuffer:
                         (64, 576, 96, 8, 7168, 3072, 1, "fp8xfp4", "swiglu_soft_clamp")
                         or variable_token_counts or need_grad):
                     raise ValueError("DEEPEP_MEGAMOE_POD_MLG=1 requires the EP64 BS96 MLG decode shape")
-                session_backend, urma_capable = "mte", False
+                import os
+                from .backend import _board_supports_udma
+                if not _board_supports_udma() or os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") not in ("", "dedicated"):
+                    raise RuntimeError("POD MLG requires SHMEM UDMA with dedicated peer queues")
+                session_backend, urma_capable = "urma", False
             if bf16 and num_shared_experts:
                 raise ValueError("Shared experts require quantized inference")
             if mma_type == "fp8xfp8" and num_shared_experts > 1:
@@ -655,7 +659,7 @@ class SymmBuffer:
     @property
     def last_launched_backend(self) -> str:
         if getattr(self, "_mlg_launched", False):
-            return "pod_mlg_shmem"
+            return "pod_mlg_shmem_udma"
         if self._plan is None or not hasattr(self._plan, "last_launched_backend"):
             return ""
         return self._plan.last_launched_backend

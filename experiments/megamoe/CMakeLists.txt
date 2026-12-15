@@ -85,6 +85,8 @@ endif()
 file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS
     "csrc/kernels/mega_moe/*.hpp" "csrc/*.hpp" "${PROJECT_SOURCE_DIR}/csrc/kernels/common/*.hpp")
 list(FILTER megamoe_headers EXCLUDE REGEX "csrc/kernels/mega_moe_urma/|csrc/kernels/mega_moe_common/")
+file(GLOB_RECURSE pod_mlg_headers CONFIGURE_DEPENDS "csrc/kernels/mega_moe/pod_mlg/*.hpp")
+list(FILTER megamoe_headers EXCLUDE REGEX "/pod_mlg/")
 set(megamoe_objects)
 set(entry_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe.cpp")
 set(object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe.o")
@@ -105,11 +107,9 @@ list(APPEND megamoe_objects "${optimized_object}")
 set(mlg_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/pod_mlg/launch.cpp")
 set(mlg_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_pod_mlg.o")
 add_custom_command(OUTPUT "${mlg_object}"
-    COMMAND "${BISHENG}" -O2 -std=c++17 -fPIC -xasc --npu-arch=dav-3510
-        --cce-auto-infer-kernel-type=false --cce-auto-sync=off
-        "$<$<BOOL:${DEEPEP_MEGAMOE_TIMER}>:-DDEEPEP_MEGAMOE_TIMER=1>"
+    COMMAND "${BISHENG}" ${megamoe_device_flags}
         -c "${mlg_entry}" -o "${mlg_object}"
-    DEPENDS "${mlg_entry}" ${megamoe_headers} COMMAND_EXPAND_LISTS VERBATIM)
+    DEPENDS "${mlg_entry}" ${pod_mlg_headers} COMMAND_EXPAND_LISTS VERBATIM)
 list(APPEND megamoe_objects "${mlg_object}")
 
 set(kernel_library "${CMAKE_CURRENT_BINARY_DIR}/libmegamoe_kernel.so")

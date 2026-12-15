@@ -18,7 +18,12 @@
 #include <simt_api/common_functions.h>
 
 
+#include "shmem.h"
+
 namespace deepep_mlg::mega_moe {
+#if defined(__CCE_AICORE__)
+inline constexpr aclshmemx_udma_op_config_t kMlgPut{1U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
+#endif
 
 constexpr bool kUseSentinelCombine = true;
 
@@ -1491,6 +1496,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t peer_begin = src_rank_idx == 0 ? 0 : pull.src_m_end[src_rank_idx - 1] - pull.src_prefix;
             const uint32_t src_slot_idx = pull.src_m_idx - peer_begin;
 
+            const uint32_t source_slot = pull.src_m_idx;
+            uint32_t second_slot = 0;
             consume_src_row();
             const auto remote_base = layout::SymBuffer::map(buffer, src_rank_idx, ub_offsets.ptr());
 
@@ -1534,6 +1541,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                 wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
                                 asc_store_dev(second_ptr, uint64_t{0});
                                 pull.src_rank_idx = src_rank_idx;
+                                second_slot = pull.src_m_idx;
                                 consume_src_row();
                                 pull.m_idx_in_block += kNumAICores;
                                 ++step_idx;
@@ -1582,15 +1590,21 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (rows == 2)
                 notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
 
-            const auto store_route = [&](uint64_t dst, uint64_t metadata) __aicore__ {
+            const auto store_route = [&](uint64_t dst, uint64_t metadata, uint32_t slot) __aicore__ {
                 const uint32_t topk_idx = static_cast<uint32_t>(metadata);
                 const uint64_t combine_m_idx = kConfig.get_combine_m_idx(topk_idx % kConfig.num_topk, topk_idx / kConfig.num_topk);
                 asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, dst), static_cast<uint32_t>(metadata >> 32));
-                asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, dst), static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24));
+                // Preserve physical GEMM rows. For one-block experts the bijective
+                // source permutation supplies a dense, per-peer return directory.
+                const bool compact = pull.expert.num_expert_m_blocks == 1;
+                const uint64_t index = compact ? (dst / BLOCK_M) * BLOCK_M + slot : dst;
+                const uint32_t high = compact ? static_cast<uint32_t>(dst % BLOCK_M) : src_rank_idx;
+                asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, index),
+                              static_cast<uint32_t>(combine_m_idx) | (high << 24));
             };
-            store_route(pool_m_idx, token_metadata);
+            store_route(pool_m_idx, token_metadata, source_slot);
             if (rows == 2)
-                store_route(pool_m_idx + kNumAICores, second_metadata);
+                store_route(pool_m_idx + kNumAICores, second_metadata, second_slot);
         }
 
         if (pull.m_idx_in_block >= pull.valid_m) {
@@ -1767,90 +1781,100 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         epi.phase = sched::BlockPhase::kNone;
     };
 
+    // A dedicated QP 0 per peer has one writer for the entire kernel. AIV1 c
+    // owns peers c and c+32, irrespective of the Dispatch permutation.
+    static_assert(kLowLatency && kConfig.num_ranks == 2 * kNumAICores &&
+                  kConfig.pod_union_sync == layout::PodUnionSync::kOff && BLOCK_M == 256);
     struct CombinePushState {
         sched::ExpertCursor<kWorkspace, kLowLatency> expert;
         uint32_t stage_idx = 0;
         uint32_t pool_block_idx = 0;
-        uint32_t m_idx_in_block;
-        uint32_t valid_m;
+        uint32_t issued[2]{};
     };
-    CombinePushState push{.expert = {.rank_idx = rank_idx}, .m_idx_in_block = core_idx};
+    CombinePushState push{.expert = {.rank_idx = rank_idx}};
+    const auto quiet_sends = [&]() __aicore__ {
+        for (uint32_t bank = 0; bank < 2; ++bank) {
+            if (push.issued[bank]) {
+                aclshmemx_udma_qp_quiet(core_idx + bank * kNumAICores, 0U);
+                push.issued[bank] = 0;
+            }
+        }
+    };
 
-    // Send BF16 rows
     const auto advance_combine_push = [&]() __aicore__ {
-        if (push.pool_block_idx == num_routed_m_blocks)
+        const uint32_t block = push.pool_block_idx;
+        if (block == num_routed_m_blocks || !comm::is_block_ready<kWorkspace>(
+                buffer, layout::kLinear2Ready, num_shared_m_blocks + block, kConfig.get_num_linear2_n_blocks()))
             return;
-        if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
-                buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
-                kConfig.get_num_linear2_n_blocks())) {
-            return;
-        }
 
-        const uint32_t pool_block_idx = push.pool_block_idx;
-        if (push.m_idx_in_block == core_idx) {
-            uint32_t expert_m_begin;
-            push.valid_m = push.expert.advance_to(buffer, pool_block_idx, &expert_m_begin);
-            if (kConfig.pod_union_fixed_m and not lag_enabled) {
-                const auto rows = sched::get_pod_v4_rows(buffer, push.expert, expert_m_begin, push.valid_m, v4_group);
-                push.valid_m = rows.end;
-                push.m_idx_in_block = sched::get_owner_first_row(rows.begin, core_idx);
-            }
-        }
-        const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
-        const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
-
-        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
-            if constexpr (kTimer) {
-                if (combine_rows++ == 0)
-                    combine_start = asc_get_system_cycle();
-            }
-            const uint32_t m_idx_in_block = push.m_idx_in_block;
-            push.m_idx_in_block += kNumAICores;
-            const uint32_t stage_idx = push.stage_idx;
-            if (++ push.stage_idx == num_push_stages)
-                push.stage_idx = 0;
-            const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);
-            const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
-            const auto src = src_block + m_idx_in_block * kConfig.hidden;
-            const uint32_t dst_rank_idx = combine_metadata >> 24;
-
-            // Load a BF16 output row
-            asc_lock(PIPE_MTE2, stage_idx);
-            copy_gm_to_ub(ub_push_token[stage_idx], src,
-                          kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
-            asc_unlock(PIPE_MTE2, stage_idx);
-
-            const auto dst = layout::SymBuffer::map(
-                kWorkspace.combine_input.get_ptr(buffer, active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden),
-                dst_rank_idx, ub_offsets.ptr());
-
-            // Push the BF16 row to its source rank through the peer window mapped by aclshmem_ptr
-            asc_lock(PIPE_MTE3, stage_idx);
-            copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
-                          kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-            asc_unlock(PIPE_MTE3, stage_idx);
-        }
-
-        if (push.m_idx_in_block >= push.valid_m) {
-            if constexpr (kTimer) {
-                if (combine_rows != 0) {
-                    wait_for_stores();
-                    timer.complete(AIV_COMBINE_BLOCK, combine_start, pool_block_idx, combine_rows,
-                                   0, v4_mixed ? v4_pass : 0, 0, combine_has_urma);
-                    combine_rows = 0;
-                    combine_has_urma = false;
+        const uint32_t valid = push.expert.advance_to(buffer, block);
+        const auto meta = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(block) * BLOCK_M);
+        const auto src_block = routed_output + kConfig.get_ring_m_idx(block) * kConfig.hidden;
+        const auto prefix = kWorkspace.expert_src_m_end.get_ptr(
+            buffer, push.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
+        const bool compact = push.expert.num_expert_m_blocks == 1;
+        constexpr uint32_t bytes = kConfig.hidden * sizeof(bfloat16_t);
+        if constexpr (kTimer)
+            combine_start = asc_get_system_cycle();
+        for (uint32_t bank = 0; bank < 2; ++bank) {
+            const uint32_t peer = core_idx + bank * kNumAICores;
+            // Single-block experts store a reverse row index in source-slot order.
+            // For split experts only consume this ready block, never read ahead.
+            const uint32_t begin = compact && peer ? asc_load_dev(prefix + peer - 1) : 0;
+            const uint32_t end = compact ? asc_load_dev(prefix + peer) : valid;
+            for (uint32_t i = begin; i < end; ++i) {
+                const uint32_t tag = asc_load_dev(meta + i);
+                if (!compact && (tag >> 24) != peer)
+                    continue;
+                const uint32_t row = compact ? tag >> 24 : i;
+                const auto src = src_block + row * kConfig.hidden;
+                const auto dst = kWorkspace.combine_input.get_ptr(buffer,
+                    active_bank_elems + static_cast<uint64_t>(tag & 0x00ffffffu) * kConfig.hidden);
+                if constexpr (kTimer)
+                    ++combine_rows;
+                if (peer != rank_idx) {
+                    // Both addresses are local symmetric-window addresses. SHMEM
+                    // translates the destination. PIPE_S does not consume UB events.
+                    aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_S, kMlgPut>(
+                        reinterpret_cast<__gm__ uint8_t*>(dst), reinterpret_cast<__gm__ uint8_t*>(src),
+                        nullptr, bytes, peer, 0U, 0U);
+                    if constexpr (kTimer)
+                        combine_has_urma = true;
+                    // Bound outstanding WQEs even when all tokens hit one expert.
+                    if (++push.issued[bank] == 32) {
+                        aclshmemx_udma_qp_quiet(peer, 0U);
+                        push.issued[bank] = 0;
+                    }
+                    continue;
                 }
+                // Self has no peer queue. Keep the local GM copy on the existing UB stages.
+                const uint32_t stage = push.stage_idx;
+                if (++push.stage_idx == num_push_stages)
+                    push.stage_idx = 0;
+                asc_lock(PIPE_MTE2, stage);
+                copy_gm_to_ub(ub_push_token[stage], src, bytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                asc_unlock(PIPE_MTE2, stage);
+                asc_lock(PIPE_MTE3, stage);
+                copy_ub_to_gm(dst, ub_push_token[stage].ptr(), 1, kConfig.hidden, bytes,
+                              asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                asc_unlock(PIPE_MTE3, stage);
             }
-            push.m_idx_in_block = core_idx;
-            ++ push.pool_block_idx;
-
-            // Enqueue completion publication after this batch's stores, including empty row owners
-            if ((not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 2) and
-                (not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
-                push.pool_block_idx == sched::combine_window_end<kWorkspace, kLowLatency>(
-                    buffer, pool_block_idx, num_routed_m_blocks, phase0_blocks)) {
-                publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
+        }
+        if constexpr (kTimer) {
+            if (combine_rows) {
+                wait_for_stores();
+                timer.complete(AIV_COMBINE_BLOCK, combine_start, block, combine_rows, 0, 0, 0, combine_has_urma);
+                combine_rows = 0;
+                combine_has_urma = false;
             }
+        }
+        ++push.pool_block_idx;
+        if (num_routed_m_blocks > kConfig.get_num_ring_blocks() &&
+            push.pool_block_idx == sched::combine_window_end<kWorkspace, kLowLatency>(
+                buffer, block, num_routed_m_blocks, phase0_blocks)) {
+            // FIX may recycle this source ring only after all remote reads retire.
+            quiet_sends();
+            publish_block_progress(layout::kCombineSent, num_shared_m_blocks + block);
         }
     };
 
@@ -1956,7 +1980,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     comm::wait_until([&]() __aicore__ {
         const uint32_t prev_pull_blk = pull.pool_block_idx, prev_pull_m = pull.m_idx_in_block;
         const uint32_t prev_epi_done = epi.num_completed_gemms, prev_epi_m = epi.m_idx_in_block;
-        const uint32_t prev_push_blk = push.pool_block_idx, prev_push_m = push.m_idx_in_block;
+        const uint32_t prev_push_blk = push.pool_block_idx;
         if (not kLowLatency and metadata_ready)
             advance_combine_completion();
 
@@ -2006,7 +2030,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if constexpr (kLowLatency) {
             const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
                 (epi.num_completed_gemms != prev_epi_done) or (epi.m_idx_in_block != prev_epi_m) or
-                (push.pool_block_idx != prev_push_blk) or (push.m_idx_in_block != prev_push_m);
+                (push.pool_block_idx != prev_push_blk);
             if (not progressed) {
                 if (kSentinel and epi.phase == sched::BlockPhase::kSharedLinear2 and
                     asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms) {
@@ -2034,6 +2058,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             advance_epilogue(true);
         if (epi.phase == sched::BlockPhase::kNone)
             advance_epilogue(true);
+        quiet_sends();
         // Drain this AIV1's own MTE3 stores (pulls, SwiGLU, combine pushes) before combine_reduce reuses UB.
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
