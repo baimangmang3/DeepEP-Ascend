@@ -9,6 +9,7 @@ from deep_ep._store import StoreGroup
 
 __all__ = [
     "SymmBuffer",
+    "transform_mlg_a4_weights",
     "bf16_mega_moe",
     "StoreGroup",
     "mega_moe",
@@ -16,3 +17,5 @@ __all__ = [
     "transform_weights_for_mega_moe",
     "prepare_weights_for_mega_moe",
 ]
+
+from .api import transform_mlg_a4_weights

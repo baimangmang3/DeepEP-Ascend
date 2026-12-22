@@ -50,6 +50,10 @@ DYNAMIC_NAMES = [
     "AIV_COMBINE_ISSUE",
     "AIV_SHARED_GMM2_WAIT",
     "AIV_SHARED_GMM2_WRITEBACK",
+    "AIV_COMBINE_URMA_SEND",
+    "AIV_COMBINE_CQE_WAIT",
+    "AIV_COMBINE_MTE_PREFIX",
+    "AIV_COMBINE_MTE_DRAIN",
 ]
 
 # W4 动态槽保存 tile/slice；其他路径保持原有区间协议。
@@ -96,6 +100,7 @@ def _layout(names):
 
 
 LAYOUT = _layout(DYNAMIC_NAMES)
+PRE_V11_LAYOUT = _layout(DYNAMIC_NAMES[:31])
 LEGACY_LAYOUT = _layout(DYNAMIC_NAMES[:16])
 COUNTERS_PER_CORE = LAYOUT.counters_per_core
 N_TIMING_COUNTER = LAYOUT.timing_counters
@@ -108,17 +113,20 @@ TOTAL_BUFFER_SIZE = LAYOUT.total
 
 
 def layout_for_size(size):
-    if size == LAYOUT.total:
-        return LAYOUT
-    if size == LEGACY_LAYOUT.total:
-        return LEGACY_LAYOUT
-    raise ValueError(f"Invalid W4A8 timer size {size}; expected {LAYOUT.total} or {LEGACY_LAYOUT.total} int64 values")
+    layouts = (LAYOUT, PRE_V11_LAYOUT, LEGACY_LAYOUT)
+    for layout in layouts:
+        if size == layout.total:
+            return layout
+    raise ValueError(f"Invalid W4A8 timer size {size}, expected one of {[x.total for x in layouts]} int64 values")
 
 
 def task_metadata(raw, core_id, logical_index, layout=LAYOUT):
     """坐标直接来自设备，不根据 shape 或耗时猜测任务身份。"""
     dynamic_index = logical_index - len(FIXED_NAMES)
     if dynamic_index < 0:
+        return {}
+    # One SHMEM batch may cross slices. Only the submitting wave is recorded.
+    if layout.names[dynamic_index // MAX_DYNAMIC_ITER] == "AIV_COMBINE_URMA_SEND":
         return {}
     offset = layout.metadata_offset + (core_id * len(layout.names) * MAX_DYNAMIC_ITER + dynamic_index) * 2
     first, second = raw[offset : offset + 2]

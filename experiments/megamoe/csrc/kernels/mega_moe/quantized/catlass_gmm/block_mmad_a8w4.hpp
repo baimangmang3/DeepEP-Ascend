@@ -344,7 +344,7 @@ public:
     CATLASS_DEVICE void operator()(TensorA& tensorA, TensorC& tensorC, GemmCoord const& actualShape,
                                    TensorMxScaleA const& tensorMxScaleA = {}, TensorMxScaleB const& tensorMxScaleB = {},
                                    bool allowDynamicB = false, TensorBias const& tensorBias = {},
-                                   InputReady inputReady = {})
+                                   InputReady inputReady = {}, uint32_t routedUb = ~0U)
     {
         // Check L1TileShape
         if constexpr (HAS_BIAS) {
@@ -395,6 +395,31 @@ public:
         // 最后K衔接：一个N半块完成累加就发FIX，不等另一半的MMAD提交。
         // FP4 位展开需补偿64倍；原生 FP8 不经过展开，FIX 必须保持1倍。
         auto emitHalf = [&](const auto& accumulator, uint32_t column, uint32_t columns) __aicore__ {
+            if constexpr (PackedWeight && ENABLE_UNIT_FLAG) {
+                using Slot = MegaMoeOptimizedImpl::RoutedG1Ub;
+                if (routedUb != Slot::Gm) {
+                    // N128 halves write separate compact planes. Retain the GM
+                    // path's FP4 scale, rounding and per-half MMAD unit flag.
+                    AscendC::LocalTensor<bfloat16_t> plane(AscendC::TPosition::VECCALC,
+                        routedUb + (column == 0U ? 0U : Slot::PlaneBytes), Slot::Rows * Slot::Cols);
+                    AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> fp{};
+                    fp.nSize = columns;
+                    fp.mSize = mBlockActual;
+                    fp.srcStride = tla::get<1, 1>(accumulator.stride()) / tla::get<0, 0>(accumulator.stride());
+                    fp.dstStride = Slot::Cols;
+                    fp.quantPre = Catlass::Gemm::Tile::CopyL0CToDstQuantMode<
+                        ArchTag, float, bfloat16_t, Catlass::Gemm::Tile::ScaleGranularity::PER_TENSOR>::VALUE;
+                    float scale = static_cast<float>(MegaMoeImpl::GmmKernel::WeightFixScale(true));
+                    fp.deqScalar = static_cast<uint64_t>(*reinterpret_cast<uint32_t*>(&scale));
+                    fp.reluEn = false;
+                    fp.dualDstCtl = 0;
+                    fp.subBlockId = 1;
+                    fp.unitFlag = 0b11;
+                    const auto src = accumulator.layout()(accumulator.coord());
+                    AscendC::Fixpipe<bfloat16_t, float, CFG_ROW_MAJOR_UB>(plane, accumulator.data()[src], fp);
+                    return;
+                }
+            }
             auto destination = GetTile(tensorC, tla::MakeCoord(0U, column), tla::MakeShape(mBlockActual, columns));
             typename TileCopy::template CopyL0CToDst<decltype(destination)> copy;
             copy.params.scale = MegaMoeImpl::GmmKernel::WeightFixScale(PackedWeight);
@@ -449,7 +474,9 @@ public:
             }
 
             const uint32_t bChunks = CeilDiv(nL1Actual, kPlan.bColumns);
-            for (uint32_t chunk = 0; chunk < bChunks; ++chunk) {
+            const bool paired = MegaMoeOptimizedImpl::GmmKernel::PairBReady(
+                PackedWeight, kPlan, kL1Actual, nL1Actual);
+            for (uint32_t chunk = paired ? 1U : 0U; chunk < bChunks; ++chunk) {
                 const uint32_t slot = (l1BListId + chunk) % L1B_STAGES;
                 const uint32_t columns = Min(kPlan.bColumns, nL1Actual - chunk * kPlan.bColumns);
                 auto paddedB = tla::MakeTensor(

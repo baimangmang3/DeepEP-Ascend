@@ -62,14 +62,19 @@ public:
     };
     using QuantOutType = typename QuantTraits<QuantMode>::OutType;
     using QuantScaleOutType = typename std::conditional<(QuantMode >= E5M2_QUANT), fp8_e8m0_t, float>::type;
+    // Direct MX: routed tensors use E2M1, both shared projections stay FP8.
+    // The byte transport must not use AscendC sub-byte tensor indexing.
+    static constexpr bool NativeA4 = QuantMode == E2M1_QUANT;
     using ActivationType = QuantOutType;
+    using DispatchByte = Std::conditional_t<NativeA4, uint8_t, ActivationType>;
+    using SharedType = fp8_e4m3fn_t;
     __aicore__ inline MegaMoeA8W8Wave(){};
     __aicore__ inline void Init(GM_ADDR context, GM_ADDR x, GM_ADDR topkIds, GM_ADDR topkWeights, GM_ADDR weight1,
                                 GM_ADDR weight2, GM_ADDR xActiveMask, GM_ADDR weightScales1, GM_ADDR weightScales2,
                                 GM_ADDR scales, GM_ADDR sharedWeight1, GM_ADDR sharedWeight2,
                                 GM_ADDR sharedWeightScales1, GM_ADDR sharedWeightScales2, GM_ADDR yOut,
                                 GM_ADDR expertTokenNumsOut, GM_ADDR workspaceGM, MegaMoeOptimizedTilingData* tilingData,
-                                GM_ADDR tilingGM);
+                                GM_ADDR tilingGM, GM_ADDR sharedX = nullptr, GM_ADDR sharedSf = nullptr);
     __aicore__ inline void Process();
 
 private:
@@ -84,7 +89,7 @@ private:
     __aicore__ inline void SendAndQuantBuffInit();
 
     __aicore__ inline void ProcessSharedExpertGmm1();
-    __aicore__ inline void ProcessMoeExpertStages();
+    __aicore__ inline void ProcessMoeExpertStages(void* routedContext);
     __aicore__ inline void ProcessSharedExpertGmm2();
     __aicore__ inline void ProcessGmmPipeline();
     __aicore__ inline bool IsSameExpertTokenPosition(const ExpertTokenPosition& currentPosition,
@@ -92,14 +97,14 @@ private:
     __aicore__ inline ExpertTokenPosition DispatchNextWave(ExpertTokenPosition& dispatchPosition);
     __aicore__ inline ExpertTokenPosition ProcessGmm1Wave(ExpertTokenPosition& gmm1Cursor,
                                                           ExpertContext& gmm1ExpertContext, GMMAddrInfo& gmm1AddrInfo,
-                                                          GmmRuntimeState& runtimeState);
+                                                          GmmRuntimeState& runtimeState, void* routedContext);
     __aicore__ inline void AdvanceStartBlockIdxForSkippedGmm1(const ExpertTokenPosition& waveBeginPosition,
                                                               const ExpertTokenPosition& waveEndPosition);
     __aicore__ inline void ProcessGmm2Wave(ExpertTokenPosition& gmm2Cursor, const ExpertTokenPosition& waveEndPosition,
                                            ExpertContext& gmm2ExpertContext, GMMAddrInfo& gmm2AddrInfo,
                                            GmmRuntimeState& runtimeState, int32_t& gmm2TileSequence,
                                            uint32_t allCoreCombineExpertIndex,
-                                           ExpertContext& allCoreCombineExpertContext);
+                                           ExpertContext& allCoreCombineExpertContext, void* routedContext);
 
     __aicore__ inline UnpermuteBufferConfig InitTokenUnpermuteBuffers();
 
@@ -154,11 +159,14 @@ private:
      *   [248, 256 KiB)    硬件保留，不使用。
      */
     LocalTensor<int32_t> resetTensor_;
-    QuantProcessScratch<ActivationType> quantProcessScratch_;
-    SharedExpertPrepareScratch<ActivationType> sharedExpertPrepareScratch_;
+    QuantProcessScratch<DispatchByte> quantProcessScratch_;
+    SharedExpertPrepareScratch<DispatchByte> sharedExpertPrepareScratch_;
     SendMaskScratch sendMaskScratch_;
-    TokenDispatchScratch<ActivationType> tokenDispatchScratch_;
+    TokenDispatchScratch<DispatchByte> tokenDispatchScratch_;
     WaveCombineScratch waveCombineScratch_;
+    // Indexed by physical Cube producer. AIV1 mirrors the complete ownership
+    // sequence, including skipped and partial expert problems across waves.
+    int32_t rowTarget_[NativeA4 && g_coreType == AIV ? 32 : 1]{};
     TokenUnpermuteScratch tokenUnpermuteScratch_;
 
     static constexpr uint32_t GMM1_TILE_M = L1_TILE_M_256;
@@ -167,7 +175,7 @@ private:
     using BlockEpilogue =
         BlockEpilogueActivationMxQuant<ActivationType, bfloat16_t, EPILOGUE_TILE_M, L1_TILE_N, false, GMM1_INTERLEAVED>;
     using SharedBlockEpilogue =
-        BlockEpilogueActivationMxQuant<ActivationType, bfloat16_t, L1_TILE_M_256, L1_TILE_N, false, GMM1_INTERLEAVED>;
+        BlockEpilogueActivationMxQuant<SharedType, bfloat16_t, L1_TILE_M_256, L1_TILE_N, false, GMM1_INTERLEAVED>;
     BlockEpilogue epilogueOp_;
     SharedBlockEpilogue sharedEpilogueOp_;
     MegaMoeOptimizedImpl::ExceptionDumpEngine exceptionDump_;
@@ -178,7 +186,7 @@ template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::InitInputPrepareConfigs()
 {
     aivJob_ = {.jobIndex = aivCoreIdx_, .totalJobs = blockAivNum_};
-    quantProcessConfig_ = CreateQuantProcessConfig<ActivationType, QuantScaleOutType, false,
+    quantProcessConfig_ = CreateQuantProcessConfig<DispatchByte, QuantScaleOutType, false,
                                                    PackedElementTraits<ActivationType>::ELEMENTS_PER_BYTE>(k_, params_);
     sendMaskConfig_ = CreateSendMaskConfig(params_, aivCoreIdx_);
 }
@@ -215,7 +223,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Init(
     GM_ADDR context, GM_ADDR x, GM_ADDR topkIds, GM_ADDR topkWeights, GM_ADDR weight1, GM_ADDR weight2,
     GM_ADDR xActiveMask, GM_ADDR weightScales1, GM_ADDR weightScales2, GM_ADDR scales, GM_ADDR sharedWeight1,
     GM_ADDR sharedWeight2, GM_ADDR sharedWeightScales1, GM_ADDR sharedWeightScales2, GM_ADDR yOut,
-    GM_ADDR expertTokenNumsOut, GM_ADDR workspaceGM, MegaMoeOptimizedTilingData* tilingData, GM_ADDR tilingGM)
+    GM_ADDR expertTokenNumsOut, GM_ADDR workspaceGM, MegaMoeOptimizedTilingData* tilingData, GM_ADDR tilingGM, GM_ADDR sharedX, GM_ADDR sharedSf)
 {
     k_ = tilingData->h;
     worldSize_ = tilingData->epWorldSize;
@@ -246,7 +254,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Init(
     params_.expertTokenNumsOutGmAddr = expertTokenNumsOut;
     params_.probsGmAddr = topkWeights;
     params_.workspaceInfo = WorkspaceInfo(workspaceGM, tilingData);
-    params_.peermemInfo = PeermemInfo(g_winRankAddr_[rankId_], tilingData, 1U);
+    if constexpr (NativeA4) {
+        // Never reconstruct shared inputs from the packed routed rows.
+        params_.workspaceInfo.sharedExpertInputDataPtr = sharedX;
+        params_.workspaceInfo.sharedExpertInputScalePtr = sharedSf;
+    }
+    params_.peermemInfo = PeermemInfo(g_winRankAddr_[rankId_], tilingData, NativeA4 ? 2U : 1U);
     params_.tilingData = tilingData;
     epilogueOp_.Init({.yGmAddr = params_.workspaceInfo.activationQuantDataPtr,
                       .yScaleGmAddr = params_.workspaceInfo.activationQuantScalePtr,
@@ -291,7 +304,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         return;
     }
 
-    tokenDispatchScratch_.revTokenElemCnt = k_;  // A8W8 输出 token 的元素数
+    tokenDispatchScratch_.revTokenElemCnt = NativeA4 ? k_ / 2U : k_;  // A8W8 输出 token 的元素数
     tokenDispatchScratch_.revScaleElemCnt =
         Ops::Base::CeilDiv(static_cast<int64_t>(k_), static_cast<int64_t>(MXFP_DIVISOR_SIZE)) *
         MXFP_MULTI_BASE_SIZE;  // 输出 token-scale 元素数，紧密排列
@@ -392,10 +405,10 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SendAnd
 
     uint32_t xOutTensorAddr1 = mxTempTensorAddr + mxTempTensorSize;
     quantProcessScratch_.xOutTensor0 =
-        LocalTensor<ActivationType>(TPosition::VECCALC, xOutTensorAddr1, xOutTensorSize / sizeof(ActivationType));
+        LocalTensor<DispatchByte>(TPosition::VECCALC, xOutTensorAddr1, xOutTensorSize / sizeof(DispatchByte));
     uint32_t xOutTensorAddr2 = xOutTensorAddr1 + xOutTensorSize;
     quantProcessScratch_.xOutTensor1 =
-        LocalTensor<ActivationType>(TPosition::VECCALC, xOutTensorAddr2, xOutTensorSize / sizeof(ActivationType));
+        LocalTensor<DispatchByte>(TPosition::VECCALC, xOutTensorAddr2, xOutTensorSize / sizeof(DispatchByte));
 
     uint32_t xInAlignAddr1 = xOutTensorAddr2 + xOutTensorSize;
     quantProcessScratch_.xInTensor0 =
@@ -458,10 +471,10 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     int32_t vecSetSyncCom = 0;
     GmmRuntimeState runtimeState{startBlockIdx_, vecSetSyncCom, gmm1PingPongIdx_};
     for (uint32_t sharedExpertIdx = 0U; sharedExpertIdx < sharedExpertNum_; ++sharedExpertIdx) {
-        UpdateSharedExpertGmm1GlobalBuffer<ActivationType, Weight1Type, ActivationType, QuantScaleOutType, false>(
+        UpdateSharedExpertGmm1GlobalBuffer<SharedType, SharedType, SharedType, QuantScaleOutType, false>(
             commonConfig_, gmmExecutionConfig_, params_.workspaceInfo, sharedWeightTensorListAddrs_, sharedEpilogueOp_,
             gmmAddrInfo, sharedExpertIdx);
-        RunSharedExpertGmm1ActivationStage<QuantOutType, Weight1Type, ActivationType, QuantScaleOutType, false,
+        RunSharedExpertGmm1ActivationStage<SharedType, SharedType, SharedType, QuantScaleOutType, false,
                                            GMM1_TILE_M, GMM1_INTERLEAVED, true>(
             commonConfig_, gmmExecutionConfig_, params_, sharedEpilogueOp_, gmmAddrInfo, problemShape, runtimeState,
             sharedExpertIdx, nullptr, nullptr, true);
@@ -482,10 +495,10 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     GmmRuntimeState runtimeState{startBlockIdx_, vecSetSyncCom, gmm2PingPongIdx_};
     GMMAddrInfo gmmAddrInfo{};
     for (uint32_t sharedExpertIdx = 0U; sharedExpertIdx < sharedExpertNum_; ++sharedExpertIdx) {
-        UpdateSharedExpertGmm2GlobalBuffer<ActivationType, Weight1Type, QuantScaleOutType, GMM1_TILE_M>(
+        UpdateSharedExpertGmm2GlobalBuffer<SharedType, SharedType, QuantScaleOutType, GMM1_TILE_M>(
             commonConfig_, gmmExecutionConfig_, params_.workspaceInfo, sharedWeightTensorListAddrs_, gmmAddrInfo,
             sharedExpertIdx);
-        RunGmm2A8W8<QuantOutType, QuantScaleOutType, GMM1_TILE_M, true, GMM1_INTERLEAVED, true>(
+        RunGmm2A8W8<SharedType, QuantScaleOutType, GMM1_TILE_M, true, GMM1_INTERLEAVED, true>(
             gmmExecutionConfig_, gmmAddrInfo, problemShape, runtimeState, nullptr, true);
     }
 }
@@ -523,7 +536,7 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
         plannedDispatchPosition = nextDispatchRange.end;
         dispatchRange.end = nextDispatchRange.end;
     }
-    DispatchTokenRange<ActivationType, QuantScaleOutType, GMM1_TILE_M, false>(
+    DispatchTokenRange<DispatchByte, QuantScaleOutType, GMM1_TILE_M, false>(
         tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, syncWorkspaceLayout_, params_,
         g_winRankAddr_, tokenDispatchScratch_, dispatchRange);
     // 整 WAVE 的数据和 ready flag 发布完成后，再提交 Dispatch 进度。
@@ -562,7 +575,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Advance
 template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessGmm1Wave(
     ExpertTokenPosition& gmm1Cursor, ExpertContext& gmm1ExpertContext, GMMAddrInfo& gmm1AddrInfo,
-    GmmRuntimeState& runtimeState)
+    GmmRuntimeState& runtimeState, void* routedContext)
 {
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 1U) {
@@ -622,7 +635,7 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
             static_cast<uint32_t>(gmm1ExpertContext.globalTokenStartIndex) + gmm1Cursor.tokenIndexInExpert;
         RunGmm1A8W8<QuantOutType, ActivationType, QuantScaleOutType, GMM1_TILE_M, EPILOGUE_TILE_M, GMM1_INTERLEAVED,
                     true>(gmmExecutionConfig_, params_, epilogueOp_, gmm1AddrInfo, gmm1WaveProblemShape,
-                          waveTokenStartIndex, runtimeState, gmm1Cursor.expertIdx, nullptr, isWholeExpert);
+                          waveTokenStartIndex, runtimeState, gmm1Cursor.expertIdx, routedContext, isWholeExpert);
 
         processedMGroupCount += problemMGroupCount;
         gmm1Cursor.tokenIndexInExpert = waveEndTokenIndexInExpert;
@@ -639,7 +652,7 @@ template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessGmm2Wave(
     ExpertTokenPosition& gmm2Cursor, const ExpertTokenPosition& waveEndPosition, ExpertContext& gmm2ExpertContext,
     GMMAddrInfo& gmm2AddrInfo, GmmRuntimeState& runtimeState, int32_t& gmm2TileSequence,
-    uint32_t allCoreCombineExpertIndex, ExpertContext& allCoreCombineExpertContext)
+    uint32_t allCoreCombineExpertIndex, ExpertContext& allCoreCombineExpertContext, void* routedContext)
 {
     while (!IsSameExpertTokenPosition(gmm2Cursor, waveEndPosition) && gmm2Cursor.expertIdx < moeExpertPerRank_) {
         if (gmm2Cursor.tokenIndexInExpert == 0U) {
@@ -694,9 +707,47 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         {
             tileSequence = &gmm2TileSequence;
         }
-        RunGmm2A8W8<QuantOutType, QuantScaleOutType, GMM1_TILE_M, false, GMM1_INTERLEAVED, true, true>(
-            gmmExecutionConfig_, gmm2AddrInfo, gmm2WaveProblemShape, runtimeState, nullptr, isWholeExpert,
-            gmm2Cursor.tokenIndexInExpert, &params_, tileSequence);
+        bool sentRows = false;
+        if constexpr (NativeA4 && g_coreType == AIV) {
+            // One branch for the entire invocation. The regular path remains
+            // active for other block counts, widths, types and both AIC/AIV0.
+            if (GetSubBlockIdx() == 1U && blockNum_ == 32U && k_ == 7168U) {
+                const uint32_t totalTiles = problemMGroupCount * gmm2TilesPerMGroup_;
+                const uint32_t origin = runtimeState.startBlockIdx;
+                auto* flags = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagGmmToEpiloguePtr);
+                const uint32_t lo = static_cast<uint32_t>(static_cast<uint64_t>(blockIdx_) * waveRowCount / 32U);
+                const uint32_t hi = static_cast<uint32_t>(static_cast<uint64_t>(blockIdx_ + 1U) * waveRowCount / 32U);
+                for (uint32_t i = 0; i < 32U; ++i) {
+                    // Rotate the first poll. Multiplicity is independent of the
+                    // swizzle within the problem. No tile coordinates are assumed.
+                    const uint32_t producer = (i + blockIdx_) & 31U;
+                    const uint32_t first = (producer + 32U - origin) & 31U;
+                    if (first >= totalTiles) continue;
+                    rowTarget_[producer] += 1U + (totalTiles - 1U - first) / 32U;
+                    if (hi > lo) {
+                        WaitUntilGmFlagAtLeast(flags + producer * INT_CACHELINE, rowTarget_[producer]);
+                    }
+                }
+                if (hi > lo) {
+                    // The original FIX->S signal already covers GM output, and
+                    // dispatch has published metadata. Use only [64,148) KiB.
+                    const auto cfg = InitWaveCombineBuffers<false, 6U>(commonConfig_, waveCombineScratch_);
+                    uint32_t sent = 0U;
+                    const uint64_t globalRow = static_cast<uint64_t>(gmm2ExpertContext.globalTokenStartIndex) +
+                                               gmm2Cursor.tokenIndexInExpert + lo;
+                    CombineWaveTokenRange(commonConfig_, cfg, waveCombineScratch_, params_, gmm2AddrInfo.gmm2OutGlobal,
+                                          lo, hi - lo, globalRow, sent);
+                    DrainCombineRowBuffers(sent, cfg.rowBufferCount, cfg.eventBase);
+                }
+                runtimeState.startBlockIdx = (origin + totalTiles) & 31U;
+                sentRows = true;
+            }
+        }
+        if (!sentRows) {
+            RunGmm2A8W8<QuantOutType, QuantScaleOutType, GMM1_TILE_M, false, GMM1_INTERLEAVED, true, true>(
+                gmmExecutionConfig_, gmm2AddrInfo, gmm2WaveProblemShape, runtimeState, routedContext, isWholeExpert,
+                gmm2Cursor.tokenIndexInExpert, &params_, tileSequence);
+        }
 
         gmm2Cursor.tokenIndexInExpert = waveEndTokenIndexInExpert;
         gmm2Cursor.globalTokenIndex += waveRowCount;
@@ -713,7 +764,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
  * DispatchTokenRange 执行搬运和 ready 发布；GMM1、Activation、GMM2 与 Combine 复用同一 WAVE 终点。
  */
 template <TemplateMegaMoeA8W8WaveTypeClass>
-__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessMoeExpertStages()
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessMoeExpertStages(void* routedContext)
 {
     // GMM1/GMM2 交错流水只记录一次阶段入口，各 Wave 完成轮次由独立计数记录。
     exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::MOE_GMM1_ACTIVATION);
@@ -759,7 +810,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     while (waveBeginPosition.expertIdx < moeExpertPerRank_) {
         const uint32_t waveStartBlockIndex = startBlockIdx_;
         ExpertTokenPosition waveEndPosition =
-            ProcessGmm1Wave(gmm1Cursor, gmm1ExpertContext, gmm1AddrInfo, gmm1RuntimeState);
+            ProcessGmm1Wave(gmm1Cursor, gmm1ExpertContext, gmm1AddrInfo, gmm1RuntimeState, routedContext);
         if constexpr (g_coreType == AIV) {
             if (GetSubBlockIdx() == 1U) {
                 waveEndPosition = hasPreparedWave ? preparedWaveEndPosition : DispatchNextWave(dispatchPosition);
@@ -779,7 +830,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
         GmmRuntimeState gmm2RuntimeState{startBlockIdx_, vecSetSyncCom, gmm2PingPongIdx_};
         ProcessGmm2Wave(gmm2Cursor, waveEndPosition, gmm2ExpertContext, gmm2AddrInfo, gmm2RuntimeState,
-                        gmm2TileSequence, allCoreCombineExpertIndex, allCoreCombineExpertContext);
+                        gmm2TileSequence, allCoreCombineExpertIndex, allCoreCombineExpertContext, routedContext);
         UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM2, ++gmm2Count);
 
         const bool hasNextWave = waveEndPosition.expertIdx < moeExpertPerRank_;
@@ -812,16 +863,33 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
 
     // Dispatch、GMM1、SwiGLU、GMM2 与 Combine 使用同一 wave 边界滚动推进。
-    ProcessMoeExpertStages();
+    if constexpr (NativeA4 && g_coreType == AIC) {
+        if (gmmExecutionConfig_.groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ) {
+            // G1 and G2 use the same NZ wave specialization. Reuse only
+            // the on-core pipeline. InitBlockMmad rebinds N/K on each switch.
+            using RoutedConfig = GmmKernel::Config<false, QuantOutType, QuantOutType, bfloat16_t,
+                                                   QuantScaleOutType, QuantScaleOutType, true, false,
+                                                   GMM1_INTERLEAVED, true>;
+            GmmKernel::BlockMmadContext<typename RoutedConfig::BlockMmad> context;
+            ProcessMoeExpertStages(&context);
+            // Drain here, before shared G2 can acquire the same physical slots.
+        } else {
+            ProcessMoeExpertStages(nullptr);
+        }
+    } else {
+        ProcessMoeExpertStages(nullptr);
+    }
 
     if constexpr (g_coreType == AIV) {
         PipeBarrier<PIPE_ALL>();
-        SyncAll<true>();
     }
-
     if (sharedExpertNum_ > 0) {
+        // Shared GMM2 reads activation tiles from all AIVs, even on ranks with no routed work.
+        SyncAll<false>();
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::SHARED_EXPERT_GMM2);
         ProcessSharedExpertGmm2();
+    } else if constexpr (g_coreType == AIV) {
+        SyncAll<true>();
     }
 }
 
@@ -835,12 +903,22 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
     // 阶段 1：AIV 完成本卡输入量化、路由 mask 推送和 flag 清零。
     exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::INPUT_PREPARE);
-    QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, false>(
+    if constexpr (NativeA4) {
+        if constexpr (g_coreType == AIV) {
+            WorkRange owned = TilingByJobContext(commonConfig_.tokenNum, aivJob_.jobIndex, aivJob_.totalJobs, 1U);
+            // The packer copies raw bytes. Scales still cover H/32 logical groups.
+            if (owned.count != 0U) PackFp8LocalTokens(owned, k_ / 2U, params_, quantProcessConfig_, quantProcessScratch_);
+        }
+    } else {
+        QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, false>(
         aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_);
+    }
     GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
                                      sendMaskScratch_);
     ResetSyncStatus<false>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
-    if (sharedExpertNum_ > 0) {
+    if constexpr (NativeA4) {
+        if constexpr (g_coreType == AIV) PipeBarrier<PIPE_ALL>();
+    } else if (sharedExpertNum_ > 0) {
         // 可选：为共享专家拆分连续布局的输入数据与 scale。
         PrepareSharedExpertInput<ActivationType, QuantScaleOutType, 1U>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, sharedExpertPrepareScratch_);

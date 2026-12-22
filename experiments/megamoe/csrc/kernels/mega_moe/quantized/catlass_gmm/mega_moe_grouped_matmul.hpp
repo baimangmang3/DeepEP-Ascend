@@ -296,7 +296,7 @@ public:
 protected:
     template <class InputReady = Catlass::EmptyClass>
     __aicore__ inline void ComputeProjection(uint32_t m, uint32_t weightN, uint32_t rows, uint32_t cols,
-                                             uint32_t outputN, InputReady inputReady = {})
+                                             uint32_t outputN, InputReady inputReady = {}, uint32_t routedUb = ~0U)
     {
         auto aAddress =
             reinterpret_cast<GM_ADDR>(ReusedActivationReadAddress(reinterpret_cast<uint64_t>(addr_.aGlobal)));
@@ -320,7 +320,7 @@ protected:
             } else {
                 auto tileC = tla::GetTile(c, tla::MakeCoord(m, outputN), tla::MakeShape(rows, cols));
                 block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
-                       Catlass::EmptyClass{}, inputReady);
+                       Catlass::EmptyClass{}, inputReady, routedUb);
             }
         };
         if (blockedWeightScales_) {
@@ -385,11 +385,11 @@ public:
         planarSingle_ = config.sharedPolicy.useSmallBatchTiles;
         halfN_ = config.outputN;
     }
-    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols)
+    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols, uint32_t routedUb)
     {
         // Logical activation columns map to contiguous gate/up pairs in GM.
         if (fused_) {
-            Pipeline::ComputeProjection(m, n * 2U, rows, cols * 2U, n * 2U);
+            Pipeline::ComputeProjection(m, n * 2U, rows, cols * 2U, n * 2U, Catlass::EmptyClass{}, routedUb);
         } else {
             Pipeline::ComputeProjection(m, n, rows, cols, n);
             if (!planarSingle_) {

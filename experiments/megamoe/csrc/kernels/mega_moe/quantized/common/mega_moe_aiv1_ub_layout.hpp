@@ -7,10 +7,14 @@
 
 namespace MegaMoeOptimizedImpl {
 struct Aiv1ResidentUbLayout {
-    static constexpr uint32_t ActivationRows = 64U;
+    static constexpr uint32_t ActivationRows = 96U;
     static constexpr uint32_t ActivationColumns = 256U;
     static constexpr uint32_t ActivationBytes =
         ActivationRows * ActivationColumns * 2U * 2U + ActivationRows * 32U + ActivationRows * ActivationColumns / 32U;
+    // Resident only on AIV1. Keep the immutable MTE3 atomic source outside
+    // activation scratch and all dispatch / combine rings.
+    static constexpr uint32_t ReadyDeltaBytes = 32U;
+    static_assert(ActivationBytes % ReadyDeltaBytes == 0U);
     static constexpr uint32_t CombineMetaRows = 384U;
     static constexpr uint32_t MetaWords = 8U;
     uint64_t dispatchBase;
@@ -42,7 +46,8 @@ MEGAMOE_UB_PLAN_INLINE Aiv1ResidentUbLayout MakeAiv1ResidentUbLayout(uint32_t hi
                                                                      uint32_t routeItems, uint32_t dispatchSlots,
                                                                      uint32_t tokenScaleBytes, uint32_t combineSlots)
 {
-    const uint64_t activationBytes = Aiv1ResidentUbLayout::ActivationBytes;
+    const uint64_t activationBytes =
+        Aiv1ResidentUbLayout::ActivationBytes + Aiv1ResidentUbLayout::ReadyDeltaBytes;
     const uint64_t routeBase = activationBytes + AlignResidentUb(uint64_t(world) * experts * 4U);
     const uint64_t copyBase = routeBase + AlignResidentUb(uint64_t(routeItems) * 4U);
     const uint64_t expertBase = copyBase + uint64_t(dispatchSlots) * tokenScaleBytes;

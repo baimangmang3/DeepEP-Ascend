@@ -8,7 +8,6 @@
 #include "mega_moe_route_compact.hpp"
 
 namespace MegaMoeOptimizedImpl {
-
 using namespace AscendC;
 
 struct SendMaskConfig {
@@ -230,8 +229,27 @@ __aicore__ inline void GatherAndSendExpertCompactRoutesDirect(const AivJobContex
     __gm__ int32_t* launchCountSlot =
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
                                           static_cast<uint64_t>(GetBlockIdx()) * RANK_SYNC_COUNTER_SLOT_BYTES);
-    // 本 launch epoch = 计数槽值+1(跨卡同步在本阶段之后执行,槽值仍为上一 launch)。
-    int32_t arrivalEpoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
+    // MLG publishes after reset. Other paths advance their epoch after routing.
+    int32_t arrivalEpoch = ((ReadGmByPassDCache(launchCountSlot) + (UseMlgDecode(params.tilingData) ? 0 : 1)) & 0x7F) | 0x80;
+    if (UseDecodeRailRouting(params.tilingData)) {
+        // EP64 uses a single producer per destination here. Preserve the
+        // receiver's padded source-major table and the per-entry epoch.
+        for (int32_t j = 0; j < ownedExpertNum; ++j) {
+            const uint32_t count = static_cast<uint32_t>(scratch.sendCntAccTensor.GetValue(j));
+            scratch.sendCntAccTensor.SetValue(j, static_cast<int32_t>(
+                (static_cast<uint32_t>(arrivalEpoch) << 24U) | count));
+        }
+        SyncFuncStatic<AscendC::HardEvent::S_MTE3, SYNC_EVENT_ID3>();
+        const uint64_t row = static_cast<uint64_t>(common.rankId) *
+                             CalcMteExpertCountRankStride(common.moeExpertPerRank);
+        GlobalTensor<int32_t> dst;
+        dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(
+            winRankAddr[job.jobIndex] + config.expertCountWinOffset) + row);
+        DataCopyPad(dst, scratch.sendCntAccTensor,
+            {1U, static_cast<uint32_t>(ownedExpertNum * sizeof(int32_t)), 0U, 0U, 0U});
+        SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID3>();
+        return;
+    }
     PublishExpertCounts(common, winRankAddr, config, scratch, ownedExpertBegin, ownedExpertNum, arrivalEpoch);
 }
 
@@ -242,17 +260,17 @@ __aicore__ inline int32_t RailItemsPerBatch(const MegaMoeSendMaskBufferConfig& c
 }
 
 // 只在所有包标记匹配后消费数据，允许网络以任意次序交付这些包。
-// 第一个包的标记还给出实际 item 数，因而可变 BS 和零 token 不必发送定容 padding 包。
-__aicore__ inline int32_t WaitRailPacketArrival(__gm__ int32_t* slot, int32_t expectEpoch)
+// UseDecodeRailRouting requires uniform token counts. The previous large-BS
+// FP8 data may share the marker address. Never derive the loop bound from it.
+__aicore__ inline int32_t WaitRailPacketArrival(__gm__ int32_t* slot, int32_t expectEpoch, int32_t totalItems)
 {
-    int32_t firstMarker = ReadGmByPassDCache(slot + RAIL_PACKET_DATA_WORDS);
-    while ((static_cast<uint32_t>(firstMarker) >> 24) != static_cast<uint32_t>(expectEpoch)) {
+    const int32_t firstMarker =
+        static_cast<int32_t>((static_cast<uint32_t>(expectEpoch) << 24U) | static_cast<uint32_t>(totalItems));
+    while (ReadGmByPassDCache(slot + RAIL_PACKET_DATA_WORDS) != firstMarker) {
         int64_t startCycle = AscendC::GetSystemCycle();
         while (AscendC::GetSystemCycle() - startCycle < GM_FLAG_POLL_BACKOFF_CYCLES) {
         }
-        firstMarker = ReadGmByPassDCache(slot + RAIL_PACKET_DATA_WORDS);
     }
-    const int32_t totalItems = firstMarker & 0x00FFFFFF;
     const int32_t packetCount = (totalItems + RAIL_PACKET_DATA_WORDS - 1U) / RAIL_PACKET_DATA_WORDS;
     for (int32_t packet = 1; packet < packetCount; ++packet) {
         __gm__ int32_t* marker = slot + packet * RAIL_PACKET_WORDS + RAIL_PACKET_DATA_WORDS;
@@ -541,14 +559,16 @@ __aicore__ inline void CalcRailRelayExpertRange(uint32_t serverExpertNum, uint32
 
 // 单批且 UB 足够时，一次 VF 生成本核所有专家的 route/count，再连续提交 route DMA。
 // 复用现有 ring 或 topkIndex 区，不增加 UB/tiling 空间；其余规格保持分批 ring 路径。
+template <bool Local = false>
 __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common, GM_ADDR* winRankAddr,
                                              const SendMaskConfig& config, SendMaskScratch& scratch,
                                              GlobalTensor<int32_t>& topkIdsGm, int32_t ownedExpertBegin,
                                              int32_t ownedExpertNum, int32_t sourceRank, int32_t srcTokenNum,
-                                             int32_t realSendTotalNum)
+                                             int32_t realSendTotalNum, uint32_t epochWord = 0U)
 {
     const MegaMoeSendMaskBufferConfig& bufferConfig = config.bufferConfig;
-    if (realSendTotalNum <= 0 || realSendTotalNum > RailItemsPerBatch(bufferConfig)) {
+    const int32_t limit = Local ? bufferConfig.routeItemsPerBatch : RailItemsPerBatch(bufferConfig);
+    if (realSendTotalNum <= 0 || realSendTotalNum > limit) {
         return false;
     }
     const uint32_t routeStrideItems =
@@ -562,19 +582,62 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
         }
         routeTensor = scratch.topkIndexTensor;
     }
-    LoadRailTopkIdsBatch(config, scratch, topkIdsGm, 0, realSendTotalNum);
+    if constexpr (Local) {
+        SyncFuncStatic<AscendC::HardEvent::V_MTE2, SYNC_EVENT_ID1>();
+        DataCopyPad(scratch.topkIdsTensor, topkIdsGm, {1U, static_cast<uint32_t>(realSendTotalNum * sizeof(int32_t)), 0U, 0U, 0U},
+                    {false,0U,0U,0U});
+        SyncFuncStatic<AscendC::HardEvent::MTE2_V, SYNC_EVENT_ID1>();
+    } else {
+        LoadRailTopkIdsBatch(config, scratch, topkIdsGm, 0, realSendTotalNum);
+    }
+    if constexpr (Local) {
+        FilterPeerRoutesVF(reinterpret_cast<__ubuf__ uint32_t*>(scratch.topkIdsTensor.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(scratch.topkIndexTensor.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(scratch.sendCntAccTensor.GetPhyAddr()),
+            static_cast<uint32_t>(realSendTotalNum), static_cast<uint32_t>(ownedExpertBegin),
+            static_cast<uint32_t>(ownedExpertNum));
+        SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
+        const uint32_t kept = static_cast<uint32_t>(scratch.sendCntAccTensor.GetValue(0));
+        SyncFuncStatic<AscendC::HardEvent::S_V, SYNC_EVENT_ID2>();
+        // If the ring lacks room the already-consumed input IDs are free.
+        if (routeBytes > ringBytes) routeTensor = scratch.topkIdsTensor;
+    UnpackPeerRoutesVF(reinterpret_cast<__ubuf__ int32_t*>(scratch.topkIndexTensor.GetPhyAddr()),
+                         reinterpret_cast<__ubuf__ int32_t*>(routeTensor.GetPhyAddr()),
+                         reinterpret_cast<__ubuf__ int32_t*>(scratch.sendCntAccTensor.GetPhyAddr()),
+                         kept, common.topK, ownedExpertBegin,
+                         static_cast<uint32_t>(ownedExpertNum), routeStrideItems);
+    } else {
     RelayCompactRoutesVF(reinterpret_cast<__ubuf__ int32_t*>(scratch.topkIdsTensor.GetPhyAddr()),
                          reinterpret_cast<__ubuf__ int32_t*>(routeTensor.GetPhyAddr()),
                          reinterpret_cast<__ubuf__ int32_t*>(scratch.sendCntAccTensor.GetPhyAddr()),
                          static_cast<uint32_t>(realSendTotalNum), common.topK, ownedExpertBegin,
                          static_cast<uint32_t>(ownedExpertNum), routeStrideItems);
+    }
     SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
     SyncFuncStatic<AscendC::HardEvent::V_MTE3, SYNC_EVENT_ID3>();
+    bool routePosted = false;
     GlobalTensor<int32_t> dstRouteGm;
     for (int32_t ownedIdx = 0; ownedIdx < ownedExpertNum; ++ownedIdx) {
         const int32_t routeCount = scratch.sendCntAccTensor.GetValue(ownedIdx);
+        if constexpr (Local) {
+            if (routeCount == 0 || routeCount > 2)
+                scratch.sendCntAccTensor.SetValue(ownedIdx, static_cast<int32_t>(epochWord | static_cast<uint32_t>(routeCount)));
+        }
         if (routeCount == 0) {
             continue;
+        }
+        // Epoch remains in bits 31:24. Bit 23 selects the inline
+        // representation, bit 22 selects one or two 11-bit positions.
+        if constexpr (Local) {
+            if (routeCount == 1 || routeCount == 2) {
+                const uint32_t off = static_cast<uint32_t>(ownedIdx) * routeStrideItems;
+                uint32_t word = 0x800000U | static_cast<uint32_t>(routeTensor.GetValue(off));
+                if (routeCount == 2) {
+                    word |= 0x400000U | (static_cast<uint32_t>(routeTensor.GetValue(off+1U)) << 11U);
+                }
+                scratch.sendCntAccTensor.SetValue(ownedIdx, static_cast<int32_t>(word | epochWord));
+                continue;
+            }
         }
         const uint32_t globalExpertId = static_cast<uint32_t>(ownedExpertBegin + ownedIdx);
         const uint64_t dstOffset =
@@ -583,11 +646,12 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
                 config.routeIndexAlignSize;
         dstRouteGm.SetGlobalBuffer(
             reinterpret_cast<__gm__ int32_t*>(winRankAddr[globalExpertId / common.moeExpertPerRank] + dstOffset));
+        routePosted = true;
         DataCopyPad(dstRouteGm, routeTensor[static_cast<uint32_t>(ownedIdx) * routeStrideItems],
                     {1U, static_cast<uint32_t>(routeCount * sizeof(int32_t)), 0U, 0U, 0U});
     }
     // count 发布可能复用 topkIndex，必须等 route DMA 完成后才能改写它。
-    SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID3>();
+    if (!Local || routePosted) SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID3>();
     return true;
 }
 
@@ -614,7 +678,8 @@ __aicore__ inline void RelayRailTopkIdsToExperts(const MoeStageCommonConfig& com
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
                                           static_cast<uint64_t>(aivCoreIdx) * RANK_SYNC_COUNTER_SLOT_BYTES);
     int32_t expectEpoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
-    const int32_t realSendTotalNum = WaitRailPacketArrival(railSlotBase, expectEpoch);
+    const int32_t realSendTotalNum = WaitRailPacketArrival(
+        railSlotBase, expectEpoch, static_cast<int32_t>(static_cast<uint64_t>(common.tokenNum) * common.topK));
     const int32_t srcTokenNum = realSendTotalNum / static_cast<int32_t>(common.topK);
     const int32_t sourceRank = static_cast<int32_t>(relayIdx * static_cast<uint32_t>(MEGA_MOE_SERVER_SIZE) +
                                                     common.rankId % static_cast<uint32_t>(MEGA_MOE_SERVER_SIZE));
@@ -707,7 +772,44 @@ __aicore__ inline void GatherAndSendExpertCompactRoutes(const AivJobContext& job
                                                         const Params& params, GM_ADDR* winRankAddr,
                                                         const SendMaskConfig& config, SendMaskScratch& scratch)
 {
+    // SendAndQuantBuffInit binds the route ring on AIV only. This entry
+    // is also called from AIC; do not access its unbound UB views.
+    if constexpr (g_coreType == AIC) {
+        return;
+    }
+
     if (UseDecodeRailRouting(params.tilingData)) {
+        // Assign one AIV per peer when each rank exposes 64 route jobs.
+        // All token stores have already finished at the local input barrier.
+        if (job.totalJobs == 64U && UseMlgDecode(params.tilingData)) {
+            // Use the existing compaction VF on this rank's topk tensor. Keep the
+            // exact peer index slots and the single source-major count publication.
+            const int32_t ownedExpertNum = static_cast<int32_t>(common.moeExpertPerRank);
+            GlobalTensor<int32_t> ids;
+            ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
+            auto* launchCountSlot = reinterpret_cast<__gm__ int32_t*>(
+                params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
+                static_cast<uint64_t>(GetBlockIdx()) * RANK_SYNC_COUNTER_SLOT_BYTES);
+            const int32_t arrivalEpoch = (ReadGmByPassDCache(launchCountSlot) & 0x7F) | 0x80;
+            if (TryRelayCompactRoutes<true>(common, winRankAddr, config, scratch, ids,
+                    static_cast<int32_t>(job.jobIndex) * ownedExpertNum, ownedExpertNum,
+                    common.rankId, common.tokenNum, common.tokenNum * common.topK, static_cast<uint32_t>(arrivalEpoch) << 24U)) {
+                {
+                    SyncFuncStatic<AscendC::HardEvent::S_MTE3, SYNC_EVENT_ID3>();
+                    const uint64_t row = static_cast<uint64_t>(common.rankId) *
+                                         CalcMteExpertCountRankStride(common.moeExpertPerRank);
+                    GlobalTensor<int32_t> dst;
+                    dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(
+                        winRankAddr[job.jobIndex] + config.expertCountWinOffset) + row);
+                    DataCopyPad(dst, scratch.sendCntAccTensor,
+                        {1U, static_cast<uint32_t>(ownedExpertNum * sizeof(int32_t)), 0U, 0U, 0U});
+                    SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID3>();
+                    return;
+                }
+            }
+            GatherAndSendExpertCompactRoutesDirect(job, common, params, winRankAddr, config, scratch);
+            return;
+        }
         GatherAndSendExpertCompactRoutesRail(job, common, params, winRankAddr, config, scratch);
     } else {
         GatherAndSendExpertCompactRoutesDirect(job, common, params, winRankAddr, config, scratch);

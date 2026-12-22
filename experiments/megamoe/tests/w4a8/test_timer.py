@@ -94,3 +94,42 @@ def test_truncated_and_overflow_rejected(raw_file):
 def test_sync_alignment_is_explicit_and_requires_anchor():
     with pytest.raises(ValueError, match="missing"):
         synchronized_rank_bases({0: [{"name": "AIC_GMM1", "start_cycle": 100, "end_cycle": 200}]})
+
+
+def test_native_combine_and_historical_layouts():
+    assert p.LAYOUT.names[-4:] == (
+        "AIV_COMBINE_URMA_SEND", "AIV_COMBINE_CQE_WAIT",
+        "AIV_COMBINE_MTE_PREFIX", "AIV_COMBINE_MTE_DRAIN",
+    )
+    for n, layout in ((16, p.LEGACY_LAYOUT), (31, p.PRE_V11_LAYOUT), (35, p.LAYOUT)):
+        assert p.layout_for_size(layout.total) is layout
+        assert layout.names == tuple(p.DYNAMIC_NAMES[:n])
+    with pytest.raises(ValueError, match="Invalid W4A8 timer size"):
+        p.layout_for_size(p.PRE_V11_LAYOUT.total + 1)
+
+
+@pytest.mark.parametrize("layout", [p.LEGACY_LAYOUT, p.PRE_V11_LAYOUT, p.LAYOUT])
+def test_compact_events_uses_capture_stride(layout):
+    from deep_ep_experimental.megamoe.timer.w4a8.breakdown import compact_events
+
+    class Sparse(dict):
+        def __len__(self):
+            return layout.total
+
+        def __missing__(self, key):
+            return 0
+
+    raw = Sparse()
+    name = "AIV_COMBINE_URMA_SEND" if layout == p.LAYOUT else "AIV_COMBINE"
+    family = layout.names.index(name)
+    core = 5
+    raw[layout.timing_counters + core * layout.dynamic_iter_per_core + family] = 1
+    off = core * layout.counters_per_core + 2 * (len(p.FIXED_NAMES) + family * p.MAX_DYNAMIC_ITER)
+    raw[off], raw[off + 1] = 17, 23
+    rows = compact_events(raw, 0)
+    assert [(r["name"], r["start_cycle"], r["end_cycle"]) for r in rows] == [(name + "_0", 17, 23)]
+
+
+def test_cross_expert_submit_has_no_slice_identity():
+    family = p.DYNAMIC_NAMES.index("AIV_COMBINE_URMA_SEND")
+    assert p.task_metadata([], 2, len(p.FIXED_NAMES) + family * p.MAX_DYNAMIC_ITER) == {}

@@ -20,10 +20,11 @@
 
 using namespace AscendC;
 
+#ifndef DEEPEP_MLG_A4_DEVICE_ONLY
 // Explicit types replace asc_opc dtype/format/tiling-key specialisation.
 // A8W4's existing matmul prologue continues to interpret weights as NZ/C0_32.
 // Batch scheduling preserves the old ACL schemMode=1 cross-core contract.
-template <bool IsA8W4, bool FuseGateUp = false>
+template <bool IsA8W4, bool FuseGateUp = false, bool WithTimer = true>
 __schedmode__(1) __global__
     __mix__(1, 2) void mega_moe_optimized_kernel(GM_ADDR context, GM_ADDR x, GM_ADDR x_scales, GM_ADDR topk_ids,
                                                  GM_ADDR topk_weights, GM_ADDR weight1, GM_ADDR weight2,
@@ -38,11 +39,11 @@ __schedmode__(1) __global__
     util_set_ffts_config(ffts_addr);
     constexpr int32_t kDispatchE4M3 = 4;
     if constexpr (IsA8W4) {
-        MegaMoeOptimizedImpl::MegaMoeA8W4Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t, kDispatchE4M3, FuseGateUp>
+        MegaMoeOptimizedImpl::MegaMoeA8W4Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t, kDispatchE4M3, FuseGateUp, WithTimer>
             op;
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-                workspace, &tiling, nullptr, timer);
+                workspace, &tiling, nullptr, WithTimer ? timer : nullptr);
         op.SetComputeReplay(compute_replay);
         op.Process();
     } else {
@@ -86,10 +87,19 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
     // 只按权重类型派发；A8W4的BS差异由公共Wave策略处理。
     if (is_a8w4) {
         // 所有合法BS均使用配对权重；与host两轮Wave预算、Python权重选择一致。
-        mega_moe_optimized_kernel<true, true><<<block_dim, ub_bytes, stream>>>(
-            context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
-            shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr, compute_replay);
+        // The same wave implementation serves both modes. Specializing the
+        // null timer lets the device compiler drop unused tracing branches.
+        if (timer == nullptr) {
+            mega_moe_optimized_kernel<true, true, false><<<block_dim, ub_bytes, stream>>>(
+                context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
+                shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
+                workspace, timer, tiling, ffts_addr, compute_replay);
+        } else {
+            mega_moe_optimized_kernel<true, true, true><<<block_dim, ub_bytes, stream>>>(
+                context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
+                shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
+                workspace, timer, tiling, ffts_addr, compute_replay);
+        }
     } else {
         mega_moe_optimized_kernel<false><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
@@ -97,3 +107,41 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
             workspace, timer, tiling, ffts_addr, compute_replay);
     }
 }
+
+// A separate symbol keeps N26's timer and dispatch ABI unchanged.
+#else
+__schedmode__(1) __global__ __mix__(1, 2) void mega_moe_mlg_a4_kernel(
+    GM_ADDR context, GM_ADDR routed_x, GM_ADDR routed_sf, GM_ADDR shared_x, GM_ADDR shared_sf,
+    GM_ADDR topk_ids, GM_ADDR topk_weights, GM_ADDR weight1, GM_ADDR weight2,
+    GM_ADDR weight_scales1, GM_ADDR weight_scales2, GM_ADDR shared_weight1, GM_ADDR shared_weight2,
+    GM_ADDR shared_weight_scales1, GM_ADDR shared_weight_scales2, GM_ADDR y, GM_ADDR expert_token_nums,
+    GM_ADDR workspace, MegaMoeOptimizedTilingData tiling, uint64_t ffts_addr)
+{
+#if defined(__NPU_DEVICE__)
+    InitSocState();
+    util_set_ffts_config(ffts_addr);
+    MegaMoeOptimizedImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t,
+                                         MegaMoeOptimizedImpl::E2M1_QUANT> op;
+    op.Init(context, routed_x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1,
+            weight_scales2, routed_sf, shared_weight1, shared_weight2, shared_weight_scales1,
+            shared_weight_scales2, y, expert_token_nums, workspace, &tiling, nullptr, shared_x, shared_sf);
+    op.Process();
+#endif
+}
+
+extern "C" __attribute__((visibility("default"))) void mega_moe_mlg_a4_kernel_do(
+    uint32_t block_dim, uint32_t ub_bytes, void* stream, uint8_t* routed_x, uint8_t* routed_sf,
+    uint8_t* context, uint8_t* x, uint8_t* x_scales, uint8_t* topk_ids, uint8_t* topk_weights,
+    uint8_t* weight1, uint8_t* weight2, uint8_t* weight_scales1, uint8_t* weight_scales2,
+    uint8_t* shared_weight1, uint8_t* shared_weight2, uint8_t* shared_weight_scales1,
+    uint8_t* shared_weight_scales2, uint8_t* y, uint8_t* expert_token_nums, uint8_t* workspace,
+    const uint8_t* tiling_host, uint64_t ffts_addr)
+{
+    const auto& tiling = *reinterpret_cast<const MegaMoeOptimizedTilingData*>(tiling_host);
+    mega_moe_mlg_a4_kernel<<<block_dim, ub_bytes, stream>>>(
+        context, routed_x, routed_sf, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1,
+        weight_scales2, shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y,
+        expert_token_nums, workspace, tiling, ffts_addr);
+}
+
+#endif

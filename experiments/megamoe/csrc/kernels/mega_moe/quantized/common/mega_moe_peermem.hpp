@@ -123,6 +123,31 @@ HOST_DEVICE bool UseDecodeRailRouting(const MegaMoeOptimizedTilingData* t)
            t->blockAivNum > CalcServerNum(t->epWorldSize);
 }
 
+// OptimizedBufferSize reserves padded counts and rail storage for the whole
+// session. Keep payload offsets stable even when successive calls cross BS256.
+HOST_DEVICE bool UseMlgPeerWindow(const MegaMoeOptimizedTilingData* t)
+{
+    return t->epWorldSize == 64U && t->moeExpertPerRank == 9U &&
+           t->h == 7168U && t->hiddenDim == 6144U && t->topK == 8U && t->sharedExpertNum == 1U &&
+           t->variableTokenCounts == 0U && t->topoType == TOPO_TYPE_MTE &&
+           t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
+}
+
+// The two inline route IDs each have 11 bits. They address the current
+// batch, not the capacity of the peer window or the padded expert stride.
+HOST_DEVICE bool SelectMlgDecode(const MegaMoeOptimizedTilingData* t)
+{
+    constexpr uint32_t maxInlineItems = 1U << 11U;
+    return UseMlgPeerWindow(t) && t->aicNum == 32U && t->blockAivNum == 64U &&
+           t->bs > 0U && t->bs <= t->numMaxTokensPerRank && t->bs <= maxInlineItems / t->topK &&
+           UseDecodeRailRouting(t);
+}
+
+HOST_DEVICE bool UseMlgDecode(const MegaMoeOptimizedTilingData* t)
+{
+    return t->mlgDecodeEnabled != 0U;
+}
+
 // Host buffer budgeting and device UB binding must use the same relay bound.
 HOST_DEVICE uint32_t CalcSendMaskExpertCapacity(const MegaMoeOptimizedTilingData* t, uint32_t routeCores)
 {
@@ -222,7 +247,15 @@ struct PeermemInfo {
             railTopkIdsRecvPtr = base + offset;
             offset += CalcRailTopkIdsRecvSize(tilingData);
         } else {
-            offset += CalcExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
+            // OptimizedBufferSize already reserves the larger padded count table and rail slots.
+            // Keep payloads out of those slots across large/small transitions. Large launches
+            // still use the original expert-major count protocol and do not read a rail pointer.
+            if (UseMlgPeerWindow(tilingData)) {
+                offset += CalcMteExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
+                offset += CalcRailTopkIdsRecvSize(tilingData);
+            } else {
+                offset += CalcExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
+            }
         }
 
         int64_t tokenScaleBytes = CalcQuantTokenScaleBytes(static_cast<int64_t>(tilingData->h), elemsPerByte);

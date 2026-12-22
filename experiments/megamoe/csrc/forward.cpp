@@ -15,6 +15,7 @@
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_launch.hpp"
+#include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_tiling.hpp"
 
 namespace deepep::megamoe {
@@ -26,8 +27,30 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, bool use_optimized,
     c10::optional<double> activation_clamp, c10::optional<torch::Tensor> routed_table,
-    c10::optional<torch::Tensor> shared_table, bool shared_is_nz)
+    c10::optional<torch::Tensor> shared_table, bool shared_is_nz, c10::optional<torch::Tensor> x_a4,
+    c10::optional<torch::Tensor> sf_a4)
 {
+    const bool a4 = x_a4.has_value();
+    TORCH_CHECK(a4 == sf_a4.has_value(), "Provide both routed FP4 data and scales");
+    if (a4) {
+        TORCH_CHECK(!urma_plan_ && use_optimized && optimized_available() && !compute_replay_ &&
+                    !timer && !routed_table && !shared_table && x_scales && shared_weight1 && activation_clamp &&
+                    *activation_clamp == -7.0 && tiling_.h == 7168 &&
+                    (tiling_.epWorldSize == 8 || tiling_.epWorldSize == 16 ||
+                     tiling_.epWorldSize == 32 || tiling_.epWorldSize == 64) &&
+                    tiling_.topK == 8 && tiling_.hiddenDim == 6144 && tiling_.moeExpertPerRank == 576U / tiling_.epWorldSize &&
+                    tiling_.sharedExpertNum == 1 && !optimized_tiling_->topkWeightsPrefetch &&
+                    !optimized_tiling_->variableTokenCounts && !optimized_tiling_->mlgDecodeEnabled &&
+                    tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_GENERAL,
+                    "Native A4 requires the independent MLG MTE plan, shared FP8, clamp7 and timer0");
+        CheckTensor(*x_a4, 2, "x_a4");
+        CheckTensor(*sf_a4, 2, "sf_a4");
+        TORCH_CHECK(x_a4->device() == x.device() && sf_a4->device() == x.device() &&
+                    x_a4->scalar_type() == torch::kUInt8 && sf_a4->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
+                    x_a4->sizes() == torch::IntArrayRef({int64_t(tiling_.bs), 3584}) &&
+                    sf_a4->sizes() == torch::IntArrayRef({int64_t(tiling_.bs), 224}) &&
+                    weight1.scalar_type() == torch::kUInt8, "Invalid routed E2M1 data, E8M0 scales or FP4 weights");
+    }
     if (urma_plan_) {
         last_launched_backend_ = "urma";
         return urma_plan_->forward(std::move(x), std::move(x_scales), std::move(topk_ids), std::move(topk_weights),
@@ -37,9 +60,9 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                                    std::move(shared_weight_scales2), std::move(out), std::move(activation_clamp),
                                    std::move(routed_table), std::move(shared_table), shared_is_nz);
     }
-    TORCH_CHECK(!activation_clamp.has_value() || (std::isfinite(*activation_clamp) && *activation_clamp > 0.0 &&
-                                                  *activation_clamp <= std::numeric_limits<float>::max()),
-                "activation_clamp must be None or finite positive FP32");
+    TORCH_CHECK(!activation_clamp.has_value() || (std::isfinite(*activation_clamp) && *activation_clamp != 0.0 &&
+                                                  std::abs(*activation_clamp) <= std::numeric_limits<float>::max()),
+                "encoded activation clamp must be finite nonzero FP32");
     TORCH_CHECK(use_optimized || (!requires_optimized_ && !activation_clamp.has_value() && !compute_replay_),
                 "The requested MegaMoE mode requires the optimized kernel");
     TORCH_CHECK(!local_buffer_.defined() || compute_replay_,
@@ -115,7 +138,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                 "weight_scales2 shape must be [local_experts, h, ceil(hiddenDim/2/64), 2]");
     TORCH_CHECK(x.device() == workspace_.device() && bs == tiling_.bs && h == tiling_.h &&
                     hidden == tiling_.hiddenDim && topk == tiling_.topK && experts == tiling_.moeExpertPerRank &&
-                    is_a8w4 == (tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4),
+                    (is_a8w4 && !a4) == (tiling_.groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4),
                 "Input/device/weights differ from the prepared plan");
 
     const bool has_shared = shared_weight1.has_value();
@@ -126,7 +149,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     int64_t shared_experts = 0;
     bool shared_weight_fp8 = false;
     if (has_shared) {
-        TORCH_CHECK(is_a8w4, "shared experts currently require A8W4 weights");
+        TORCH_CHECK(is_a8w4 || use_optimized, "A8W8 shared experts require the optimized kernel");
         CheckTensor(*shared_weight1, 3, "shared_weight1");
         CheckTensor(*shared_weight2, 3, "shared_weight2");
         CheckTensor(*shared_weight_scales1, 4, "shared_weight_scales1");
@@ -220,17 +243,27 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         ss1_ptr = reinterpret_cast<uint8_t*>(rows + 2 * shared_experts);
         ss2_ptr = reinterpret_cast<uint8_t*>(rows + 3 * shared_experts);
     }
+    if (a4) {
+        // Generic MX and A4_NZ have identical host workspace bounds. Actual
+        // packed rows are half width. Keep masks, scales and shared rows full.
+        local_opt_tiling.groupedMatmulMode = MegaMoeOptimizedImpl::GROUPED_MATMUL_MODE_A4W4_NZ;
+        mega_moe_mlg_a4_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), opt(x_a4), opt(sf_a4),
+            ptr(context_), ptr(x), opt(x_scales), ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr,
+            sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr, ptr(y), ptr(expert_tokens), ptr(workspace_), tiling, ffts_);
+        last_launched_backend_ = "mte_mlg_a4";
+    } else {
     const bool launch_flag = use_optimized ? compute_replay_ : shared_weight_fp8;
     launch(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x), opt(x_scales),
            ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr, sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr, ptr(y),
            ptr(expert_tokens), ptr(workspace_), opt(timer), tiling, ffts_, launch_flag);
+    }
     // The direct kernel launch bypasses the PyTorch dispatcher; record that
     // every argument remains live until the current NPU stream reaches it.
     for (const auto* tensor : {&x, &topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2,
                                &workspace_, &context_, &y, &expert_tokens}) {
         c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
     }
-    for (const auto* opt_tensor : {&timer, &routed_table, &shared_table}) {
+    for (const auto* opt_tensor : {&timer, &routed_table, &shared_table, &x_a4, &sf_a4}) {
         if (opt_tensor->has_value()) {
             c10_npu::NPUCachingAllocator::recordStream(opt_tensor->value().storage().data_ptr(), stream);
         }
