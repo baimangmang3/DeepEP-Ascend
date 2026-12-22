@@ -123,13 +123,21 @@ HOST_DEVICE bool UseDecodeRailRouting(const MegaMoeOptimizedTilingData* t)
            t->blockAivNum > CalcServerNum(t->epWorldSize);
 }
 
-// Shared by the host UB planner and device routing. All 96 * 8 indices fit in 11 bits.
-HOST_DEVICE bool UseMlgDecode(const MegaMoeOptimizedTilingData* t)
+// Shared by the host UB planner and device routing. Up to 256 * 8 distinct source slots fit in 11 bits.
+HOST_DEVICE bool SelectMlgDecode(const MegaMoeOptimizedTilingData* t)
 {
     return t->epWorldSize == 64U && t->aicNum == 32U && t->blockAivNum == 64U &&
            t->h == 7168U && t->hiddenDim == 6144U && t->topK == 8U && t->sharedExpertNum == 1U &&
-           t->moeExpertPerRank == 9U && t->variableTokenCounts == 0U && t->bs == 96U &&
+           t->moeExpertPerRank == 9U && t->variableTokenCounts == 0U &&
+           (t->bs == 96U || (t->bs <= t->numMaxTokensPerRank &&
+               t->numMaxTokensPerRank <= 3072U &&
+               (t->bs == 24U || t->bs == 32U || t->bs == 64U || t->bs == 128U || t->bs == 256U))) &&
            t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && UseDecodeRailRouting(t);
+}
+
+HOST_DEVICE bool UseMlgDecode(const MegaMoeOptimizedTilingData* t)
+{
+    return t->mlgDecodeEnabled != 0U;
 }
 
 // Host buffer budgeting and device UB binding must use the same relay bound.
@@ -231,7 +239,20 @@ struct PeermemInfo {
             railTopkIdsRecvPtr = base + offset;
             offset += CalcRailTopkIdsRecvSize(tilingData);
         } else {
-            offset += CalcExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
+            // OptimizedBufferSize already reserves the larger padded count table and rail slots.
+            // Keep payloads out of those slots across large/small transitions. Large launches
+            // still use the original expert-major count protocol and do not read a rail pointer.
+            const bool mlgWindow = tilingData->epWorldSize == 64U && tilingData->moeExpertPerRank == 9U &&
+                tilingData->h == 7168U && tilingData->hiddenDim == 6144U && tilingData->topK == 8U &&
+                tilingData->sharedExpertNum == 1U && tilingData->numMaxTokensPerRank <= 3072U &&
+                tilingData->variableTokenCounts == 0U && tilingData->topoType == TOPO_TYPE_MTE &&
+                tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
+            if (mlgWindow) {
+                offset += CalcMteExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
+                offset += CalcRailTopkIdsRecvSize(tilingData);
+            } else {
+                offset += CalcExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
+            }
         }
 
         int64_t tokenScaleBytes = CalcQuantTokenScaleBytes(static_cast<int64_t>(tilingData->h), elemsPerByte);

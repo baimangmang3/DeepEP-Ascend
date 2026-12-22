@@ -50,7 +50,8 @@ public:
         c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out,
         bool use_optimized = false, c10::optional<double> activation_clamp = c10::nullopt,
         c10::optional<torch::Tensor> routed_table = c10::nullopt,
-        c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false);
+        c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false,
+        c10::optional<torch::Tensor> x_a4 = c10::nullopt, c10::optional<torch::Tensor> sf_a4 = c10::nullopt);
 
     void warmup_jit(uint32_t shared_mode = 0);
     void release_urma_channels() noexcept;

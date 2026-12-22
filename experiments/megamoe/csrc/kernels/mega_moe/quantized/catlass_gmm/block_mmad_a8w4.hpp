@@ -449,7 +449,9 @@ public:
             }
 
             const uint32_t bChunks = CeilDiv(nL1Actual, kPlan.bColumns);
-            for (uint32_t chunk = 0; chunk < bChunks; ++chunk) {
+            const bool paired = MegaMoeOptimizedImpl::GmmKernel::PairBReady(
+                PackedWeight, kPlan, kL1Actual, nL1Actual);
+            for (uint32_t chunk = paired ? 1U : 0U; chunk < bChunks; ++chunk) {
                 const uint32_t slot = (l1BListId + chunk) % L1B_STAGES;
                 const uint32_t columns = Min(kPlan.bColumns, nL1Actual - chunk * kPlan.bColumns);
                 auto paddedB = tla::MakeTensor(

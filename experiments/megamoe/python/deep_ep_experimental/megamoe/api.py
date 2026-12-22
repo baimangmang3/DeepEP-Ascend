@@ -123,6 +123,7 @@ class SymmBuffer:
         save_dispatched_x: bool = True,
         route_weight_before_quant: bool = False,
         variable_token_counts: bool = False,
+        mixed_a4w4: bool = False,
     ):
         import torch
         import torch.distributed as dist
@@ -228,6 +229,7 @@ class SymmBuffer:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
         config = (
+            mixed_a4w4,
             num_experts,
             num_max_tokens_per_rank,
             num_topk,
@@ -308,6 +310,25 @@ class SymmBuffer:
                     )
                 )
             capacity = mte_symm_bytes + urma_symm_bytes
+        self._a4_bytes = self._a4_offset = 0
+        self._a4_plans = {}
+        self._a4_context = self._a4_workspace = None
+        self.x_A4 = self.x_A4_sf = None
+        if type(mixed_a4w4) is not bool:
+            raise TypeError("mixed_a4w4 must be a bool")
+        if mixed_a4w4:
+            if (size not in (8, 16, 32, 64) or (hidden, intermediate_hidden, num_experts, num_topk, num_shared_experts)
+                    != (7168, 3072, 576, 8, 1) or session_backend != "mte"
+                    or mma_type != "fp8xfp4" or activation != "swiglu_soft_clamp"
+                    or route_weight_before_quant or variable_token_counts or need_grad):
+                raise ValueError("Mixed precision requires MLG EP8/16/32/64 MTE, one FP8 shared expert and post-GMM2 weights")
+            # Reserve a separate window, including all counters and rank metadata.
+            # The same runtime/stream and the same rank order serve both windows.
+            self._a4_offset = ((capacity + 2097151) // 2097152) * 2097152
+            self._a4_world = size
+            self._a4_local = num_experts // size
+            self._a4_bytes = int(ext.buffer_size(size, self._a4_local, num_max_tokens_per_rank, 8, 7168, True))
+            capacity = self._a4_offset + self._a4_bytes
         self._lock = threading.Lock()
         self._device = torch.device(f"npu:{npu_api().current_device()}")
         self._plan = self._plan_bs = None
@@ -338,6 +359,9 @@ class SymmBuffer:
         error = None
         try:
             self.allocate_inputs()
+            if self._a4_bytes:
+                self.x_A4 = torch.empty((num_max_tokens_per_rank, 3584), dtype=torch.int8, device=self._device)
+                self.x_A4_sf = torch.empty((num_max_tokens_per_rank, 112), dtype=torch.int16, device=self._device)
             if not bf16 and not urma_capable and hasattr(ext, "max_workspace_bytes"):
                 ws_bytes = int(
                     ext.max_workspace_bytes(
@@ -366,7 +390,7 @@ class SymmBuffer:
         if session_backend != "mte":
             runtime_kwargs["backend"] = session_backend
         # Keep the MTE plan and request dedicated UDMA queues only for MLG decode.
-        if (size == 64 and num_max_tokens_per_rank == 96 and hidden == 7168 and intermediate_hidden == 3072
+        if (size == 64 and 24 <= num_max_tokens_per_rank <= 3072 and hidden == 7168 and intermediate_hidden == 3072
                 and num_topk == 8 and num_experts == 576 and num_shared_experts == 1
                 and mma_type == "fp8xfp4" and not variable_token_counts and not need_grad
                 and activation == "swiglu_soft_clamp" and session_backend == "mte"):
@@ -403,6 +427,38 @@ class SymmBuffer:
             (self.num_max_tokens_per_rank, self.num_topk), dtype=torch.int32, device=self._device
         )
         self.topk_weights = torch.empty_like(self.topk_idx, dtype=torch.float32)
+        return self
+
+    def prepare_a4(self, bs):
+        """Prime one routed A4W4 shape, outside graph capture, on all ranks."""
+        if not self._a4_bytes:
+            raise ValueError("Enable mixed_a4w4 at SymmBuffer creation")
+        if type(bs) is not int or not 1 <= bs <= self.num_max_tokens_per_rank:
+            raise ValueError("A4 batch exceeds the symmetric window")
+        with self._lock:
+            rt = self._runtime
+            rt.ensure_alive()
+            if bs in self._a4_plans:
+                return self
+            if self._stream_is_capturing():
+                raise RuntimeError("Prime A4 plans outside capture")
+            ext = _extension()
+            base = require_native("MegaMoE").megamoe_workspace_address(rt.native)
+            if self._a4_offset + self._a4_bytes > rt.native.capacity:
+                raise RuntimeError("Insufficient mixed-precision SHMEM capacity")
+            caller = npu_api().current_stream(rt.device)
+            rt.stream.wait_stream(caller)
+            with npu_api().stream(rt.stream):
+                plan = ext.Plan(self.x[:bs], 3072, 8, self._a4_local, self._a4_world,
+                                self.num_max_tokens_per_rank, False, 1,
+                                self.ranks_per_node, ext.ffts_config(), base + self._a4_offset, self._a4_bytes,
+                                -1, False, False, self._a4_workspace, context_hint=self._a4_context)
+                if not plan.optimized_available:
+                    raise RuntimeError("Native MLG A4 requires optimized MTE")
+                self._a4_context = plan.context_tensor
+                self._a4_workspace = plan.workspace_tensor
+                self._a4_plans[bs] = plan
+            caller.wait_stream(rt.stream)
         return self
 
     def _prepare(
@@ -493,7 +549,7 @@ class SymmBuffer:
                 plan_max_tokens = self.num_max_tokens_per_rank
             else:
                 symm_addr = base_address
-                symm_bytes = self._mte_symm_bytes if self._urma_capable else runtime.native.capacity
+                symm_bytes = self._mte_symm_bytes if self._urma_capable or getattr(self, "_a4_bytes", 0) else runtime.native.capacity
                 plan_max_tokens = min(
                     self.num_max_tokens_per_rank, getattr(self, "_mte_max_tokens", self.num_max_tokens_per_rank)
                 )
@@ -738,6 +794,9 @@ class SymmBuffer:
             if hasattr(self, "_graph_plans"):
                 self._graph_plans.clear()
             self._runtime.close()
+            self._a4_plans = {}
+            self._a4_context = self._a4_workspace = None
+            self.x_A4 = self.x_A4_sf = None
             self._shared_workspace = None
             self._mte_context = None
             self.x = self.x_sf = self.topk_idx = self.topk_weights = None
@@ -1478,10 +1537,14 @@ def fp8_fp4_mega_moe(
     *,
     x: Tensor | None = None,
     timer: Tensor | None = None,
+    y_fp4: Tensor | None = None,
 ) -> None:
     """Write BF16 y in place, return None; accumulate stats if supplied.
 
     Positional parameters follow DeepGEMM. Ascend-only keyword extensions:
+    y_fp4 selects routed A4. It is an INPUT alias of sym_buffer.x_A4[:BS]
+    paired with sym_buffer.x_A4_sf[:BS]. Refresh both, as well as x and
+    x_sf (FP8 shared path), for every layer. The only output is BF16 y.
     x is optional BF16 [BS,H] (quantized internally, NOT BF16 GEMM);
     timer is a fresh buffer.allocate_timer() for a separate diagnostic call.
     Routed weights are applied after GMM2; see README numerical compatibility.
@@ -1496,6 +1559,14 @@ def fp8_fp4_mega_moe(
     if y.ndim != 2 or y.dtype != torch.bfloat16:
         raise ValueError("y must be BF16 [BS,H]")
     bs = y.shape[0]
+    if y_fp4 is not None:
+        if (x is not None or timer is not None or cumulative_local_expert_recv_stats is not None
+                or activation != "swiglu_soft_clamp" or activation_clamp != 7.0):
+            raise ValueError("MLG A4 requires buffered dual inputs, soft clamp 7, no stats and timer0")
+        _run_mlg_a4(sym_buffer, y, y_fp4, l1_weights, l2_weights, shared_l1_weights, shared_l2_weights)
+        return
+    if isinstance(l1_weights, _MlgA4Weight) or isinstance(l2_weights, _MlgA4Weight):
+        raise ValueError("A4 weights require the matching buffered A4 input")
     if x is not None and (x.dtype != torch.bfloat16 or tuple(x.shape) != (bs, sym_buffer.hidden)):
         raise ValueError("x override must be BF16 [BS,H]; omit x for buffered FP8 input")
     _run(
@@ -1554,3 +1625,85 @@ def bf16_mega_moe(
         activation_clamp,
         fast_math,
     )
+
+
+class _MlgA4Weight(tuple):
+    """Planar gate/up, direct MXFP4 NZ. Never reuse the N26 tiled layout."""
+
+
+def transform_mlg_a4_weights(l1_weights, l2_weights):
+    """Prepare standard physical NZ, unshifted E8M0. Start from original ND."""
+    import torch
+    import torch_npu
+    result = []
+    local = None
+    for pair, n, k in ((l1_weights, 6144, 7168), (l2_weights, 7168, 3072)):
+        if not isinstance(pair, tuple) or len(pair) != 2 or isinstance(pair, _MlgA4Weight):
+            raise ValueError("Expected raw (E2M1 weight, E8M0 scale)")
+        data, sf = pair
+        if data.ndim != 3 or data.shape[0] not in (9, 18, 36, 72):
+            raise ValueError("MLG expects 576 routed experts equally split over EP8/16/32/64")
+        if local is None:
+            local = data.shape[0]
+        if data.shape[0] != local:
+            raise ValueError("GMM1 and GMM2 must have the same local expert count")
+        if (data.dtype not in (torch.int8, torch.uint8) or data.device.type != "npu"
+                or data.device != sf.device or not data.is_contiguous() or not sf.is_contiguous()
+                or tuple(data.shape) != (local, n, k // 2) or torch_npu.get_npu_format(data) != 2):
+            raise ValueError("Expected packed, contiguous routed ND [local, N, K/2]")
+        if sf.dtype == torch.int16 and tuple(sf.shape) == (local, n, k // 64):
+            sf = sf.view(torch.uint8).view(torch.float8_e8m0fnu).reshape(local, n, k // 64, 2)
+        if sf.dtype != torch.float8_e8m0fnu or tuple(sf.shape) != (local, n, k // 64, 2):
+            raise ValueError("Expected E8M0 [local,N,K/64,2] or int16 [local,N,K/64]")
+        # Catlass nZ for native E2M1 uses 64 K positions (32 packed bytes)
+        # per row, not the 16-byte K32 of the N26 vector expansion path.
+        # Keep physical bytes in ND storage. TLA interprets them as nZ.
+        raw = data.view(torch.uint8).reshape(local, n, k // 64, 32)
+        nz = raw.transpose(1, 2).contiguous().reshape(local, n, k // 2)
+        result.append(_MlgA4Weight((nz, sf)))
+    return tuple(result)
+
+
+def _run_mlg_a4(b, y, packed, w1, w2, shared1, shared2):
+    import torch
+    if not b._a4_bytes or not (isinstance(w1, _MlgA4Weight) and isinstance(w2, _MlgA4Weight)):
+        raise ValueError("Use mixed_a4w4=True and transform_mlg_a4_weights for A4 layers")
+    if any(t.ndim < 1 or t.shape[0] != b._a4_local for t in (*w1, *w2)):
+        raise ValueError("A4 weights or scales do not match this EP group")
+    bs = y.shape[0]
+    if (not 1 <= bs <= b.num_max_tokens_per_rank or tuple(y.shape) != (bs, 7168)
+            or tuple(packed.shape) != (bs, 3584) or packed.dtype not in (torch.uint8, torch.int8)):
+        raise ValueError("Expected output BF16 [BS,H] and packed routed input [BS,H/2]")
+    if packed.device != b.x_A4.device or packed.data_ptr() != b.x_A4.data_ptr():
+        raise ValueError("Use x_A4[:BS] with x_A4_sf[:BS] from the same buffer")
+    sw1, ss1 = _pair(shared1, "shared_l1_weights")
+    sw2, ss2 = _pair(shared2, "shared_l2_weights")
+    for t in (sw1, sw2):
+        if t.dtype != torch.float8_e4m3fn or t.ndim != 3 or t.shape[0] != 1:
+            raise ValueError("Use one prepared FP8 shared expert retaining the leading expert dimension")
+        _check_shared_fp8_weight_format(t, "shared expert")
+    sf = b.x_A4_sf[:bs].view(torch.uint8).view(torch.float8_e8m0fnu)
+    args = (b.x[:bs], b.x_sf[:bs], b.topk_idx[:bs], b.topk_weights[:bs], w1[0], w2[0], w1[1], w2[1])
+    if (y.device != b._device or not y.is_contiguous() or y.requires_grad):
+        raise ValueError("Expected contiguous local A4 output")
+    for t in (*args, sw1, sw2, ss1, ss2, packed, sf):
+        if t.device != b._device or not t.is_contiguous() or t.requires_grad:
+            raise ValueError("MLG A4 inference requires contiguous tensors on the session device")
+        if t.untyped_storage().data_ptr() == y.untyped_storage().data_ptr():
+            raise ValueError("A4 output overlaps input")
+    if bs not in b._a4_plans:
+        b.prepare_a4(bs)
+    with b._lock:
+        rt = b._runtime
+        rt.ensure_alive()
+        caller = npu_api().current_stream(rt.device)
+        rt.stream.wait_stream(caller)
+        with npu_api().stream(rt.stream):
+            plan = b._a4_plans[bs]
+            result = plan.forward(*args, None, sw1, sw2, ss1, ss2, y, True, -7.0, None, None, True,
+                                  packed.view(torch.uint8), sf)
+            if plan.last_launched_backend != "mte_mlg_a4":
+                raise RuntimeError("A4 kernel selection failed")
+        caller.wait_stream(rt.stream)
+        for tensor in result:
+            tensor.record_stream(caller)

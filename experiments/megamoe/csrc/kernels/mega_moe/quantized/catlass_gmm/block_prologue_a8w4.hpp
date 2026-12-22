@@ -93,7 +93,7 @@ public:
             }
             for (uint32_t i = 0; i < UB_OUTPUT_STAGES; i++) {
                 ubCastOutTensor[i] = params.resource.ubBuf.template GetBufferByByte<ElementOut>(
-                    UB_INPUT_STAGES * UB_INPUT_BYTES + i * 256U);
+                    UB_INPUT_STAGES * UB_INPUT_BYTES + i * UB_OUTPUT_BYTES);
                 ubOutputEventList[i] = i;
             }
         }
@@ -191,8 +191,11 @@ public:
                 }
                 ubInputListId = (ubInputListId + 1U) % UB_INPUT_STAGES;
                 ubOutputListId = (ubOutputListId + 1U) % UB_OUTPUT_STAGES;
-                // 小M每K窗口依次发布N0/N128；每个独立64KiB槽均有自己的full/empty。
-                AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + l1BListId);
+                const bool paired = MegaMoeOptimizedImpl::GmmKernel::PairBReady(
+                    PACKED_WEIGHT, kPlan, actualK, actualBlockShape.n());
+                if (!paired || n != 0U) {
+                    AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + l1BListId);
+                }
                 l1BListId = (l1BListId + 1) % L1B_STAGES;
             }
         }
@@ -283,7 +286,7 @@ public:
 
         params.loopKNum = tla::get<0, 1>(tensorCastIn.shape());
         params.nRealSizeAlign = tla::get<1, 1>(tensorCastIn.shape()) * AscendC::BLOCK_CUBE;
-        params.innerDstStride = AscendC::GetVecLen() * UB_OUTPUT_STAGES;
+        params.innerDstStride = AscendC::GetVecLen();
         params.innerLoopNum = (params.nRealSizeAlign * tla::get<0, 0>(tensorCastIn.shape())) /
                               static_cast<uint64_t>(AscendC::GetVecLen());
         params.loopKDstStride = params.innerLoopNum * params.innerDstStride;
@@ -341,13 +344,11 @@ public:
     template <class TensorDst, class TensorSrc>
     __aicore__ inline void CopyUb2L1(TensorDst const& dstTensor, TensorSrc const& srcTensor)
     {
-        // 将交错输出中的当前槽收集为连续 NZ L1；跨过其他 UB 槽的向量。
-        constexpr uint32_t VECTOR_BYTES = 256U;
+        // Each output slot is contiguous, including fallback panels.
         constexpr uint32_t BLOCK_BYTES = 32U;
         const uint32_t elements = tla::get<0, 1>(srcTensor.shape()) * C0_SIZE_B8 * tla::get<1, 0>(srcTensor.shape()) *
                                   tla::get<1, 1>(srcTensor.shape());
-        AscendC::DataCopyParams dataCopyParams(elements / VECTOR_BYTES, VECTOR_BYTES / BLOCK_BYTES,
-                                               (UB_OUTPUT_STAGES - 1U) * VECTOR_BYTES / BLOCK_BYTES, 0);
+        AscendC::DataCopyParams dataCopyParams(1U, elements / BLOCK_BYTES, 0U, 0U);
         auto dstOffset = dstTensor.layout()(dstTensor.coord());
         AscendC::DataCopy(dstTensor.data()[dstOffset], srcTensor.data(), dataCopyParams);
     }

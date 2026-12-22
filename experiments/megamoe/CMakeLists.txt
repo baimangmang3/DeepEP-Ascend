@@ -101,6 +101,14 @@ add_custom_command(OUTPUT "${optimized_object}"
     DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${optimized_object}")
 
+# Give mixed A4 its own device image. Both objects remain in one shared library.
+set(route_a4_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_route_a4.o")
+add_custom_command(OUTPUT "${route_a4_object}"
+    COMMAND "${BISHENG}" ${megamoe_device_flags}
+        -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1 -DDEEPEP_MLG_A4_DEVICE_ONLY=1 -c "${optimized_entry}" -o "${route_a4_object}"
+    DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
+list(APPEND megamoe_objects "${route_a4_object}")
+
 set(kernel_library "${CMAKE_CURRENT_BINARY_DIR}/libmegamoe_kernel.so")
 add_custom_command(OUTPUT "${kernel_library}"
     COMMAND "${BISHENG}" -shared --cce-fatobj-link ${megamoe_objects}

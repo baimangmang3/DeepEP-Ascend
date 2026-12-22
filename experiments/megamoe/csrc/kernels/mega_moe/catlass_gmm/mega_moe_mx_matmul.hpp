@@ -52,8 +52,16 @@ class CatlassMxMatmul {
     using TileCopy = MxStageTileCopy<
         Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, B, BLayout, SA, SALayout, SB, SBLayout, C, Row, void>>;
     using Policy = Catlass::Gemm::MmadMx<Arch, true, 2, 1, false, 2, 2, 2, 2>;
-    using L1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<256>>;
-    using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
+    // A4M2: reuse the byte budget of an FP8 K256 panel.
+    // This parent uses the wider K512 GM-to-L1 panel for FP4.
+    static constexpr int PanelK = std::is_same_v<A, __fp4e2m1x2> ? 512 : 256;
+    using L1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<PanelK>>;
+    // One 256x256 MXFP4 operand occupies 32 KiB. Two stages fit in
+    // each 64 KiB L0 bank. Retain the K128 path for all other operands.
+    static constexpr bool RoutedMx4 = Config::IS_WEIGHT_NZ && !Config::IS_SHARED &&
+        std::is_same_v<A, __fp4e2m1x2> && std::is_same_v<B, __fp4e2m1x2>;
+    static constexpr int MmadK = RoutedMx4 ? 256 : 128;
+    using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<MmadK>>;
     using Block = Catlass::Gemm::Block::MegaMoeBlockMmadMx<Policy, L1, L0, A, B, C, void, TileCopy>;
     Catlass::Gemm::Block::MegaMoeResource resource_;
     Block block_;
