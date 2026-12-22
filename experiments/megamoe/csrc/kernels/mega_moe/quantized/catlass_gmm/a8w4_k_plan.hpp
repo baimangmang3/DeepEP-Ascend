@@ -34,5 +34,11 @@ __aicore__ constexpr inline A8W4KPlan MakeA8W4KPlan(uint32_t m)
     }
     return {256U, 256U, 256U};
 }
+// Both N128 copies are enqueued on the same MTE3 pipe. A single completion
+// on the second slot covers both stores, but each slot keeps its own empty credit.
+__aicore__ constexpr inline bool PairBReady(bool packed, A8W4KPlan plan, uint32_t k, uint32_t n)
+{
+    return packed && plan.bColumns == 128U && k == 512U && n == 256U;
+}
 }  // namespace MegaMoeOptimizedImpl::GmmKernel
 #endif

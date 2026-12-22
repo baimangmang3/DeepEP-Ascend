@@ -97,6 +97,7 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.numMaxTokensPerRank = max_tokens;
     t.dispatchRanksPerNode = ranks_per_node;
     t.variableTokenCounts = variable_token_counts ? 1U : 0U;
+    t.mlgDecodeEnabled = optimized::SelectMlgDecode(&t) ? 1U : 0U;
     t.dispatchBufferConfig = quantized_buffers::DispatchConfig<MegaMoeOptimized::MegaMoeDispatchBufferConfig>(
         t, DispatchCopyBytes(t), platform.ub);
     if (optimized::UseMlgDecode(&t)) {

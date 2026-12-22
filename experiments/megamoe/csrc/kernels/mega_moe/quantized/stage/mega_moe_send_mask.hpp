@@ -260,17 +260,17 @@ __aicore__ inline int32_t RailItemsPerBatch(const MegaMoeSendMaskBufferConfig& c
 }
 
 // 只在所有包标记匹配后消费数据，允许网络以任意次序交付这些包。
-// 第一个包的标记还给出实际 item 数，因而可变 BS 和零 token 不必发送定容 padding 包。
-__aicore__ inline int32_t WaitRailPacketArrival(__gm__ int32_t* slot, int32_t expectEpoch)
+// UseDecodeRailRouting requires uniform token counts. The previous large-BS
+// FP8 data may share the marker address. Never derive the loop bound from it.
+__aicore__ inline int32_t WaitRailPacketArrival(__gm__ int32_t* slot, int32_t expectEpoch, int32_t totalItems)
 {
-    int32_t firstMarker = ReadGmByPassDCache(slot + RAIL_PACKET_DATA_WORDS);
-    while ((static_cast<uint32_t>(firstMarker) >> 24) != static_cast<uint32_t>(expectEpoch)) {
+    const int32_t firstMarker =
+        static_cast<int32_t>((static_cast<uint32_t>(expectEpoch) << 24U) | static_cast<uint32_t>(totalItems));
+    while (ReadGmByPassDCache(slot + RAIL_PACKET_DATA_WORDS) != firstMarker) {
         int64_t startCycle = AscendC::GetSystemCycle();
         while (AscendC::GetSystemCycle() - startCycle < GM_FLAG_POLL_BACKOFF_CYCLES) {
         }
-        firstMarker = ReadGmByPassDCache(slot + RAIL_PACKET_DATA_WORDS);
     }
-    const int32_t totalItems = firstMarker & 0x00FFFFFF;
     const int32_t packetCount = (totalItems + RAIL_PACKET_DATA_WORDS - 1U) / RAIL_PACKET_DATA_WORDS;
     for (int32_t packet = 1; packet < packetCount; ++packet) {
         __gm__ int32_t* marker = slot + packet * RAIL_PACKET_WORDS + RAIL_PACKET_DATA_WORDS;
@@ -678,7 +678,8 @@ __aicore__ inline void RelayRailTopkIdsToExperts(const MoeStageCommonConfig& com
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
                                           static_cast<uint64_t>(aivCoreIdx) * RANK_SYNC_COUNTER_SLOT_BYTES);
     int32_t expectEpoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
-    const int32_t realSendTotalNum = WaitRailPacketArrival(railSlotBase, expectEpoch);
+    const int32_t realSendTotalNum = WaitRailPacketArrival(
+        railSlotBase, expectEpoch, static_cast<int32_t>(static_cast<uint64_t>(common.tokenNum) * common.topK));
     const int32_t srcTokenNum = realSendTotalNum / static_cast<int32_t>(common.topK);
     const int32_t sourceRank = static_cast<int32_t>(relayIdx * static_cast<uint32_t>(MEGA_MOE_SERVER_SIZE) +
                                                     common.rankId % static_cast<uint32_t>(MEGA_MOE_SERVER_SIZE));
