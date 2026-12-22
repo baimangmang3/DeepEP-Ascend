@@ -1,4 +1,12 @@
-// Copyright (c) 2026, Lu Lu
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See third-party/cann.LICENSE for the full text of the License.
+ */
 // Modified by SimpleBright_Man 2026
 
 #ifndef DEEPEP_OPTIMIZED_MEGA_MOE_TYPES_H
@@ -56,8 +64,8 @@ struct GMMAddrInfo {
     OptimizedAscendTimerDevice* timer = nullptr;
     // 仅非量化、非prefetch的routed Wave启用；GM计数此时表示issued而非completed。
     bool gmm1AsyncCompletion = false;
-    bool a4TileEvents = false;
-    bool a4SplitRows = false;
+    bool routedG1Slots = false;
+    bool g1FirstPairGm = false;
     // 完整专家行数，不是当前wave/slice的M；0表示未知，缓存策略保持默认。
     uint32_t expertTokenCount = 0U;
 };

@@ -5,7 +5,25 @@
 
 namespace MegaMoeOptimizedImpl {
 // AIC<->AIV1专用两槽完成通道，不与AIV0权重通道(4..11)共享。
-// GM输出仍按专家/tile独立寻址；credit保护完成事件槽的复用，不改变输出布局。
+// The two sequence credits also own two disjoint BF16 gate/up pairs.
+// Slots are indexed by the per-core issue sequence, never by expert ID.
+struct RoutedG1Ub {
+    static constexpr uint32_t Rows = 96U;
+    static constexpr uint32_t Cols = 128U;
+    static constexpr uint32_t PlaneBytes = Rows * Cols * 2U;
+    static constexpr uint32_t SlotBytes = 2U * PlaneBytes;
+    static constexpr uint32_t Gm = ~0U;
+
+    __aicore__ static inline uint32_t Base(uint32_t sequence)
+    {
+        return (sequence & 1U) * SlotBytes;
+    }
+    __aicore__ static inline bool Direct(bool enabled, uint32_t m, uint32_t n)
+    {
+        return enabled && m != 0U && m <= Rows && n == Cols;
+    }
+};
+
 struct Gmm1AsyncCompletion {
     static constexpr unsigned STAGES = 2;
     static constexpr unsigned FULL = 12;
@@ -23,12 +41,12 @@ struct Gmm1AsyncCompletion {
     }
     __aicore__ static inline void PublishCompleted(unsigned sequence)
     {
-        // FIX队列顺序保证gate/up两个投影均已写GM，才发出full事件。
+        // FIX full covers both halves, whether the destination is UB or GM.
         asc_sync_intra_arrive(PIPE_FIX, AIV1 | (FULL + sequence % STAGES));
     }
     __aicore__ static inline void WaitConsumer(unsigned sequence)
     {
-        // AIV等待时flag使用本地低4位；GM->UB读取必须位于这个MTE2依赖之后。
+        // The MTE2 -> V edge also orders direct UB consumption after FIX full.
         asc_sync_intra_wait(PIPE_MTE2, FULL + sequence % STAGES);
     }
     __aicore__ static inline void ReleaseConsumer(unsigned sequence)

@@ -294,17 +294,9 @@ public:
     }
 
 protected:
-    // Native FP8 NZ shared projections only. Packed route weights
-    // retain the AIV0 expansion and existing BFull/BEmpty protocol.
-    __aicore__ inline bool NativeSharedB() const
-    {
-        // NZ loads need complete MX groups and a representable DMA stride.
-        return !IsGmm2 && C::IS_SHARED && std::is_same_v<W, __fp8e4m3> && !AivWriteback && config_.k % 64U == 0 &&
-               config_.n % 256U == 0 && config_.n <= 0xffffU;
-    }
     template <class InputReady = Catlass::EmptyClass>
     __aicore__ inline void ComputeProjection(uint32_t m, uint32_t weightN, uint32_t rows, uint32_t cols,
-                                             uint32_t outputN, InputReady inputReady = {})
+                                             uint32_t outputN, InputReady inputReady = {}, uint32_t routedUb = ~0U)
     {
         auto aAddress =
             reinterpret_cast<GM_ADDR>(ReusedActivationReadAddress(reinterpret_cast<uint64_t>(addr_.aGlobal)));
@@ -324,13 +316,11 @@ protected:
                     tla::MakeTensor(ub, tla::MakeLayout<Out, LayoutC>(rows, L1_TILE_N), Catlass::Arch::PositionUB{});
                 auto tileC = tla::GetTile(ubC, tla::MakeCoord(0, 0), tla::MakeShape(rows, cols));
                 block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
-                       Catlass::EmptyClass{}, inputReady, NativeSharedB() ? addr_.bGlobal : nullptr, config_.n,
-                       weightN);
+                       Catlass::EmptyClass{}, inputReady);
             } else {
                 auto tileC = tla::GetTile(c, tla::MakeCoord(m, outputN), tla::MakeShape(rows, cols));
                 block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
-                       Catlass::EmptyClass{}, inputReady, NativeSharedB() ? addr_.bGlobal : nullptr, config_.n,
-                       weightN);
+                       Catlass::EmptyClass{}, inputReady, routedUb);
             }
         };
         if (blockedWeightScales_) {
@@ -348,11 +338,11 @@ protected:
 
     __aicore__ inline void DequantizeWeight(uint32_t weightN, uint32_t rows, uint32_t cols)
     {
-        if (NativeSharedB()) return;
         AscendC::GlobalTensor<W> weight;
         weight.SetGlobalBuffer(reinterpret_cast<__gm__ W*>(addr_.bGlobal));
         // 单 M-block 专家没有跨 M 的权重复用，避免流式权重挤占输入/元数据缓存。
-        if (config_.m <= L1_TILE_M_256) {
+        // 多 M-block 保持默认缓存；不改变权重布局、数值或完成协议。
+        if (config_.m <= 256U) {
             weight.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         }
         auto b = tla::MakeTensor(weight, block_.params.layoutPrologueB, Catlass::Arch::PositionGM{});
@@ -395,12 +385,11 @@ public:
         planarSingle_ = config.sharedPolicy.useSmallBatchTiles;
         halfN_ = config.outputN;
     }
-    template <class InputReady = Catlass::EmptyClass>
-    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols, InputReady inputReady = {})
+    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols, uint32_t routedUb)
     {
         // Logical activation columns map to contiguous gate/up pairs in GM.
         if (fused_) {
-            Pipeline::ComputeProjection(m, n * 2U, rows, cols * 2U, n * 2U, inputReady);
+            Pipeline::ComputeProjection(m, n * 2U, rows, cols * 2U, n * 2U, Catlass::EmptyClass{}, routedUb);
         } else {
             Pipeline::ComputeProjection(m, n, rows, cols, n);
             if (!planarSingle_) {
