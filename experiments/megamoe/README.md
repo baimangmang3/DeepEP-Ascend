@@ -10,6 +10,7 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
+| MLG 按层切换 A8W4 和 A4W4 | `"fp8xfp4"` 加 `mixed_a4w4=True` | `fp8_fp4_mega_moe` | 1 个 FP8 共享专家 |
 | W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 每卡 0 或 1 个 FP8 共享专家 |
 | BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe` | 不支持 |
 
@@ -27,13 +28,14 @@ def fp8_fp4_mega_moe(
     cumulative_local_expert_recv_stats=None,
     recipe=(1, 1, 32), activation="swiglu",
     activation_clamp=None, fast_math=True,
-    *, x=None, timer=None,
+    *, x=None, timer=None, y_fp4=None,
 ) -> None: ...
 ```
 
 | 参数/输入 | 类型、形状与用途 |
 | --- | --- |
 | `y` | 调用方预分配的 BF16 `[B,H]` 输出，不能与输入重叠 |
+| `y_fp4` | 仅 MLG A4 层传入 `sym_buffer.x_A4[:B]`，它是打包的路由**输入**。见 [MLG 接入与验证](mlg-decode.md) |
 | `sym_buffer.x / x_sf` | 默认输入：FP8 E4M3 `[B,H]` + E8M0 `[B,H/32]`，调用前填入 buffer 的前 B 行 |
 | `x` | 可选 BF16 `[B,H]`，覆盖 buffer 中的 FP8 输入；内部量化为 FP8，**不是 BF16 GEMM** |
 | `sym_buffer.topk_idx` | int32 `[B,K]`，全局专家 ID，同 token 不重复且不能为 -1 |

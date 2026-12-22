@@ -66,7 +66,7 @@ __simd_vf__ inline void RelayCompactRoutesVF(__ubuf__ int32_t* topkIds, __ubuf__
 }
 
 // Keep matching (expert, flattened top-k offset) pairs in source order.
-// For MLG EP64 BS96, expert < 576 and at most 768 slots are read per rank.
+// MLG EP64 reads up to 256 * 8 slots per rank. Mask the partial final vector.
 __simd_vf__ inline void FilterPeerRoutesVF(__ubuf__ uint32_t* ids, __ubuf__ uint32_t* out,
     __ubuf__ uint32_t* count, uint32_t items, uint32_t first, uint32_t width)
 {
