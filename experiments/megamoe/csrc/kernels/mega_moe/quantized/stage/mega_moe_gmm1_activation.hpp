@@ -94,7 +94,11 @@ __aicore__ inline void Gmm1AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
         if (gmmAddrInfo.gmm1AsyncCompletion) {
             Gmm1AsyncCompletion::AcquireProducer(gmm1TileReadySequence);
         }
-        blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
+        const bool direct = (!gmmAddrInfo.g1FirstPairGm || gmm1TileReadySequence >= 2) &&
+            RoutedG1Ub::Direct(gmmAddrInfo.routedG1Slots, Get<M_VALUE>(actualShape),
+                                                 Get<N_VALUE>(actualShape));
+        blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
+                          direct ? RoutedG1Ub::Base(gmm1TileReadySequence) : RoutedG1Ub::Gm);
 
         if (gmmAddrInfo.gmm1AsyncCompletion) {
             Gmm1AsyncCompletion::PublishCompleted(gmm1TileReadySequence);
@@ -114,7 +118,7 @@ template <typename ElementC, typename MakeLayoutC, bool IsWaveFlagGrained, typen
 __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQuantOp, TensorC& l0cOutGm,
                                                 const GMMAddrInfo& gmmAddrInfo, const Config& config,
                                                 const ActualShape& actualShape, uint32_t mLoc, uint32_t nLoc,
-                                                bool deferOutput = false)
+                                                bool deferOutput = false, uint32_t slotBase = 0U)
 {
     if (Get<M_VALUE>(actualShape) == 0U) {
         return;
@@ -127,9 +131,9 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
     constexpr uint32_t ubRows = ActivationQuantOp::UB_TILE_M;
     constexpr uint32_t ubColumns = ActivationQuantOp::UB_TILE_N;
     auto layoutL0cUb = MakeLayoutC{}(ubRows, ubColumns);
-    int64_t ubOffsetFirst = 0;
+    int64_t ubOffsetFirst = slotBase;
     constexpr uint32_t ubBufferSize = ubRows * ubColumns;
-    int64_t ubOffsetSecond = static_cast<int64_t>(ubBufferSize) * sizeof(ElementC);
+    int64_t ubOffsetSecond = ubOffsetFirst + static_cast<int64_t>(ubBufferSize) * sizeof(ElementC);
     auto tensorBlockUbFirst = Te::MakeTensor(Te::MakeMemPtr<Te::Location::UB, ElementC>(ubOffsetFirst), layoutL0cUb);
     auto tensorBlockUbSecond = Te::MakeTensor(Te::MakeMemPtr<Te::Location::UB, ElementC>(ubOffsetSecond), layoutL0cUb);
     auto copyGm2Ub = AscendC::Te::MakeCopy(AscendC::Te::CopyGM2UB{});
@@ -143,8 +147,13 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
             l0cOutGm.Slice(Te::MakeCoord(mLoc + row, gateLoc), Te::MakeShape(count, Get<N_VALUE>(actualShape)));
         auto tensorBlockGmSecond =
             l0cOutGm.Slice(Te::MakeCoord(mLoc + row, upLoc), Te::MakeShape(count, Get<N_VALUE>(actualShape)));
-        AscendC::Te::Copy(copyGm2Ub, tensorBlockUbFirst, tensorBlockGmFirst);
-        AscendC::Te::Copy(copyGm2Ub, tensorBlockUbSecond, tensorBlockGmSecond);
+        // A large/skewed tile is written to GM as one tile. Even its last
+        // short segment must read GM. Never use 'count' to choose the path.
+        if (!RoutedG1Ub::Direct(gmmAddrInfo.routedG1Slots, Get<M_VALUE>(actualShape),
+                                Get<N_VALUE>(actualShape))) {
+            AscendC::Te::Copy(copyGm2Ub, tensorBlockUbFirst, tensorBlockGmFirst);
+            AscendC::Te::Copy(copyGm2Ub, tensorBlockUbSecond, tensorBlockGmSecond);
+        }
         activationQuantOp.LoadRouteWeights(gmmAddrInfo.metaInfoGlobal, mLoc + row, count);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
@@ -267,7 +276,8 @@ template <typename ElementA, typename ElementB, typename ElementC, typename Elem
 __aicore__ inline __gm__ int32_t* RunReadyGmm1ActivationTileA8W4(
     ActivationQuantOp& activationQuantOp, const ProblemShape& problemShape, const GMMAddrInfo& gmmAddrInfo,
     const BlockJobContext& blockJob, uint32_t loopIdx, uint32_t expertBeforeCnt,
-    OptimizedAscendTimer::DynamicTimingType timingType = OptimizedAscendTimer::AIV_SWIGLU, bool deferOutput = false)
+    OptimizedAscendTimer::DynamicTimingType timingType = OptimizedAscendTimer::AIV_SWIGLU, bool deferOutput = false,
+    uint32_t slotBase = 0U)
 {
     using GmmConfig = GmmKernel::Config<true, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB, false,
                                         false, false, true, FuseGateUp>;
@@ -288,7 +298,7 @@ __aicore__ inline __gm__ int32_t* RunReadyGmm1ActivationTileA8W4(
                                         decltype(config)::GMM1_TILE_N);
     {
         GmmKernel::Gmm1Aiv1EpilogueTileA8W4<ElementC, typename GmmConfig::MakeLayoutC, true>(
-            activationQuantOp, gmC, gmmAddrInfo, config, shape, m, n, deferOutput);
+            activationQuantOp, gmC, gmmAddrInfo, config, shape, m, n, deferOutput, slotBase);
     }
     return gmmAddrInfo.activationToGmm2Flag == nullptr
                ? nullptr
