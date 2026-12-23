@@ -44,11 +44,21 @@ __aicore__ inline void activate(const Flow& f, const Tile& tile, Clock<Trace>& c
         signal<PIPE_MTE2, PIPE_V>(1);
     }
     if constexpr (!Packed || Half != 0) take<PIPE_V>(lane, slot.credit());
-    if (tile.shared) {
+    if (!tile.shared && (Packed || Half == 0)) waitFlag<PIPE_MTE2, PIPE_V>(1);
+    // forward.cpp passes a negative bound only for the registered MLG A8W4
+    // soft-clamp path. Keep the original paired hard-clamp and FP4 paths.
+    if (!Packed && f.a.clamp < 0.0F) {
+        if (tile.shared) {
+            MegaMoeOptimizedImpl::DeepInferSwiGluQuant<false, false, true, true, true>(
+                input, input + 128, data, exponents, nullptr, rows, 128, 256, 128, -f.a.clamp);
+        } else {
+            MegaMoeOptimizedImpl::DeepInferSwiGluQuant<true, false, true, true, true>(
+                input, input + 128, data, exponents, weights, rows, 128, 256, 128, -f.a.clamp);
+        }
+    } else if (tile.shared) {
         MegaMoeOptimizedImpl::DeepInferSwiGluQuant<false, false, false, true>(
             input, input + 128, data, exponents, nullptr, rows, 128, 256, 128, f.a.clamp);
     } else {
-        if constexpr (Packed || Half == 0) waitFlag<PIPE_MTE2, PIPE_V>(1);
         MegaMoeOptimizedImpl::DeepInferSwiGluQuant<true, Packed, false, true>(
             input, input + 128, data, exponents, weights, rows, 128, 256, 128, f.a.clamp);
     }

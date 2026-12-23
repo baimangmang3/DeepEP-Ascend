@@ -143,14 +143,16 @@ def _load_native():
         raise ImportError("Native extension must belong to this deep_ep installation")
     directory = Path(__file__).resolve().parent
     info = json.loads((directory / "_build_info.json").read_text(encoding="utf-8"))
-    bundle = _load_bundled_shmem(directory, info)
-    _preload_dynamic_device_libraries(directory, info)
     # The JIT Host extension links the framework libraries, even on the first Buffer call.
     try:
         importlib.import_module("torch")
         importlib.import_module("torch_npu")
     except ImportError as exc:
         raise ImportError("Loading deep_ep._C requires matching torch and torch_npu installations") from exc
+    # Load torch_npu before exposing SHMEM symbols globally. Device registration
+    # still precedes the first native extension import and Buffer construction.
+    bundle = _load_bundled_shmem(directory, info)
+    _preload_dynamic_device_libraries(directory, info)
     try:
         module = importlib.import_module("deep_ep._C")
     except ImportError as exc:

@@ -145,6 +145,10 @@ def test_extended_shapes_support_registered_ll(peer, mma, h, inner, k, experts, 
         (64, 512, 1536, 1536, 16, 1),
         (64, 384, 7168, 3072, 6, 0),
         (64, 384, 7168, 3072, 6, 1),
+        (8, 576, 7168, 3072, 8, 1),
+        (16, 576, 7168, 3072, 8, 1),
+        (32, 576, 7168, 3072, 8, 1),
+        (64, 576, 7168, 3072, 8, 1),
     ],
 )
 def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, inner, k, shared):
@@ -172,10 +176,13 @@ def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, 
 
     ext._WaveWindow = window
     monkeypatch.setattr(type(backend.buffer.x), "data_ptr", lambda t: t.data.ctypes.data, raising=False)
+    soft = experts == 576 and not packed
     buf = api.SymmBuffer(
         pg, experts, 32, k, h, inner, shared, mma, ranks_per_node=min(8, world), route_weight_before_quant=True,
+        activation="swiglu_soft_clamp" if soft else "swiglu",
     )
     try:
+        assert buf._mlg_soft_ll is soft
         assert calls == [(4096, 2 << 20, packed, "ep64" if world > 8 else "", h, k)]
         assert buf._session_backend == "mte" and buf.uses_ll and buf._ll_channels == (42 if world > 8 else 1)
         assert buf.topk_idx.shape == (32, k)

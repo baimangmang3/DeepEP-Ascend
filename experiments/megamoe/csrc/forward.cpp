@@ -31,11 +31,19 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> x_fp4_sf, c10::optional<torch::Tensor> rms_weight, double rms_eps, bool soft_clamp)
 {
     TORCH_CHECK(!(soft_clamp || rms_weight) || (use_optimized && optimized_tiling_ &&
-                !compute_replay_ && !urma_plan_ && !optimized_tiling_->panelPipeline),
-                "Extended epilogues require an ordinary optimized Wave plan");
+                !compute_replay_ && !urma_plan_), "Extended epilogues require an optimized plan");
+    // EP128 pads 576 logical experts to five physical slots per rank.
+    const auto ep = tiling_.epWorldSize;
+    const bool grid = ((ep == 8 || ep == 16 || ep == 32 || ep == 64) && ep * tiling_.moeExpertPerRank == 576) ||
+                      (ep == 128 && tiling_.moeExpertPerRank == 5);
+    const bool mlg_pre = soft_clamp && !is_a4w4_ && optimized_tiling_->topkWeightsPrefetch &&
+                         tiling_.h == 7168 && tiling_.hiddenDim == 6144 && tiling_.topK == 8 &&
+                         tiling_.sharedExpertNum == 1 && grid;
     TORCH_CHECK(!soft_clamp || (!is_a4w4_ && activation_clamp.has_value() &&
-                optimized_tiling_->groupedMatmulMode == MegaMoeOptimizedImpl::GROUPED_MATMUL_MODE_A8W4),
-                "Soft clamp requires A8W4 and a positive finite clamp");
+                std::isfinite(*activation_clamp) &&
+                (!optimized_tiling_->panelPipeline || mlg_pre)),
+                "Soft clamp requires A8 with a finite limit and LL requires MLG preweight");
+    TORCH_CHECK(!rms_weight || !optimized_tiling_->panelPipeline, "RMSNorm requires ordinary Wave");
     if (rms_weight) {
         CheckTensor(*rms_weight, 1, "rms_weight");
         TORCH_CHECK(rms_weight->device() == x.device() && rms_weight->scalar_type() == torch::kFloat32 &&
@@ -159,7 +167,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     int64_t shared_experts = 0;
     bool shared_weight_fp8 = false;
     if (has_shared) {
-        TORCH_CHECK(is_a8w4, "shared experts currently require A8W4 weights");
+        TORCH_CHECK(is_a8w4 || (use_optimized && tiling_.sharedExpertNum == 1),
+                    "A8W8 shared experts require the S1 MX Wave plan");
         CheckTensor(*shared_weight1, 3, "shared_weight1");
         CheckTensor(*shared_weight2, 3, "shared_weight2");
         CheckTensor(*shared_weight_scales1, 4, "shared_weight_scales1");
@@ -220,7 +229,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     MegaMoeOptimizedTilingData local_opt_tiling;
     if (use_optimized && (activation_clamp || routed_table || shared_table || rms_weight)) {
         local_opt_tiling = *optimized_tiling_;
-        local_opt_tiling.softClamp = soft_clamp;
+        local_opt_tiling.softClamp = mlg_pre ? MegaMoeOptimized::kMlgSoftPreweight : soft_clamp;
         if (activation_clamp) {
             const float bound = static_cast<float>(*activation_clamp);
             TORCH_CHECK(bound > 0 && (!soft_clamp || std::isfinite(2.0F / bound)), "Unrepresentable activation limit");

@@ -105,7 +105,7 @@ def mte_config_supported(
     if mma_type == "fp4xfp4":
         return (hidden % 256 == 0 and max_tokens <= 1024 and topk <= num_experts
                 and num_shared_experts in (0, 1))
-    if not (0 <= num_shared_experts <= 8) or (num_shared_experts > 0 and mma_type != "fp8xfp4"):
+    if not (0 <= num_shared_experts <= (1 if mma_type == "fp8xfp8" else 8)):
         return False
     return True
 
@@ -191,6 +191,13 @@ def select_call_backend(
     if min_bs <= effective_bs <= URMA_MAX_BS:
         return "urma"
     return "mte"
+
+
+def mlg_ll_shape(world, experts, topk, hidden, intermediate, shared, mma):
+    # Keep soft-clamp LL opt-in restricted to the physical MLG expert grid.
+    # HCCL order, registration, capacity and fixed rows are checked by ll_eligible.
+    return (world in (8, 16, 32, 64) and mma == "fp8xfp4"
+            and (experts, topk, hidden, intermediate, shared) == (576, 8, 7168, 3072, 1))
 
 
 def _ll_geometry(world, per_host, experts, shared, width, inner, topk, capacity, mma, pre, variable, training):
