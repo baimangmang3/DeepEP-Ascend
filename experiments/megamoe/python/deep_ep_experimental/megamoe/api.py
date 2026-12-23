@@ -182,15 +182,18 @@ class SymmBuffer:
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
             if activation not in ("swiglu", "swiglu_soft_clamp") or mma_type not in {"fp8xfp4", "fp4xfp4", "fp8xfp8", "bf16xbf16"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp4xfp4, fp8xfp8 or bf16xbf16 is supported")
-            from .backend import ll_eligible, mte_config_supported, select_session_backend, urma_config_supported
+            from .backend import ll_eligible, mlg_ll_shape, mte_config_supported, select_session_backend, urma_config_supported
 
-            if activation == "swiglu_soft_clamp" and mma_type != "fp8xfp4":
-                raise ValueError("Soft clamp requires FP8xFP4")
+            if activation == "swiglu_soft_clamp" and mma_type not in ("fp8xfp4", "fp8xfp8"):
+                raise ValueError("Soft clamp requires FP8 activations")
             shape = (
                 size, num_experts, num_max_tokens_per_rank, num_topk, hidden,
                 intermediate_hidden, mma_type, num_shared_experts,
             )
-            if route_weight_before_quant and activation == "swiglu":
+            mlg_soft_ll = activation == "swiglu_soft_clamp" and mlg_ll_shape(
+                size, num_experts, num_topk, hidden, intermediate_hidden, num_shared_experts, mma_type
+            )
+            if route_weight_before_quant and (activation == "swiglu" or mlg_soft_ll):
                 local = ranks_per_node or int(os.environ.get("LOCAL_WORLD_SIZE") or 0)
                 use_ll = ll_eligible(
                     size, local, num_experts, num_shared_experts, hidden, intermediate_hidden,
@@ -227,8 +230,10 @@ class SymmBuffer:
                     if raw_urma_clos not in ("", "0", "1"):
                         raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS must be 0 or 1")
                     urma_clos = raw_urma_clos == "1"
-            if mma_type not in ("fp8xfp4", "fp4xfp4") and num_shared_experts:
-                raise ValueError("Shared experts currently require FP8xFP4 weights")
+            if mma_type == "bf16xbf16" and num_shared_experts:
+                raise ValueError("Shared experts require quantized weights")
+            if mma_type == "fp8xfp8" and num_shared_experts > 1:
+                raise ValueError("A8W8 supports at most one FP8 shared expert")
             if type(route_weight_before_quant) is not bool or type(variable_token_counts) is not bool:
                 raise TypeError("route_weight_before_quant and variable_token_counts must be bool")
             if variable_token_counts and mma_type != "fp8xfp4":
@@ -310,7 +315,8 @@ class SymmBuffer:
             if mma_type == "fp4xfp4":
                 a4_size = dict(is_a4w4=True, route_weight_before_quant=route_weight_before_quant)
             if mte_capable:
-                req_opt = mma_type == "fp4xfp4" or route_weight_before_quant or variable_token_counts
+                req_opt = (mma_type == "fp4xfp4" or route_weight_before_quant or variable_token_counts
+                           or activation == "swiglu_soft_clamp" or (mma_type == "fp8xfp8" and num_shared_experts == 1))
                 try:
                     mte_symm_bytes = int(
                         ext.buffer_size(size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, req_opt,
@@ -367,6 +373,7 @@ class SymmBuffer:
         self._urma_clos = urma_clos
         self._session_backend = session_backend
         self._use_ll = use_ll
+        self._mlg_soft_ll = use_ll and mlg_soft_ll
         self._fallback_bytes = fallback_bytes
         self._agreed_ll = None
         self.activation = activation
@@ -432,16 +439,20 @@ class SymmBuffer:
         if bf16:
             self._runtime.barrier()
 
-    def _ll_streams(self, compatible, routed, shared, packed, capturing):
+    def _ll_streams(self, compatible, routed, shared, packed, capturing, panel_owner=None):
         """Select the wire protocol once under the buffer lock, before plan lookup."""
         from .ll_weights import streams
+
+        # Prepared MLG layers own their private panel streams. Keep agreement,
+        # registration and locks on the buffer shared by all layers.
+        owner = self if panel_owner is None else panel_owner
 
         if self._agreed_ll is False:
             return None
         if self._agreed_ll is True:
             if not compatible:
                 raise ValueError("LL inputs or epilogue changed; call prepare collectively before switching")
-            return streams(self, routed, shared, packed, capturing)
+            return streams(owner, routed, shared, packed, capturing)
         if capturing:
             raise RuntimeError("Warm up LL selection before graph capture")
 
@@ -450,7 +461,7 @@ class SymmBuffer:
         panels = error = None
         if compatible:
             try:
-                panels = streams(self, routed, shared, packed, False)
+                panels = streams(owner, routed, shared, packed, False)
             except Exception as exc:
                 if not self._fallback_bytes or not isinstance(exc, ValueError):
                     error = f"{type(exc).__name__}: {exc}"
@@ -469,7 +480,7 @@ class SymmBuffer:
             raise ValueError("LL warmup failed: " + "; ".join(failures))
         self._agreed_ll = all(ready for ready, _ in choices)
         if not self._agreed_ll:
-            self._ll_panels = None
+            owner._ll_panels = None
             return None
         return panels
 
@@ -1469,7 +1480,7 @@ def _run(
     b = sym_buffer
     ll = getattr(b, "uses_ll", False)
     if soft_clamp and (activation_clamp is None or native_a4):
-        raise ValueError("Soft SwiGLU needs an A8W4 plan and a positive limit")
+        raise ValueError("Soft SwiGLU needs FP8 activations and a positive limit")
     if rms_weight is not None:
         if (not math.isfinite(rms_eps) or rms_eps <= 0 or rms_weight.device != b._device
                 or rms_weight.dtype not in (torch.float32, torch.bfloat16) or rms_weight.shape != (b.hidden,)
@@ -1662,6 +1673,8 @@ def _run(
         sw1, sw2 = shared[:2]
         if sw1.dtype != sw2.dtype:
             raise TypeError("Shared L1 and L2 weights must use the same dtype")
+        if getattr(b, "mma_type", None) == "fp8xfp8" and sw1.dtype != torch.float8_e4m3fn:
+            raise TypeError("A8W8 requires an FP8 shared expert")
         if native_a4:
             if sw1.dtype != torch.float8_e4m3fn:
                 raise TypeError("Native A4W4 requires A8W8 shared experts")
@@ -1716,11 +1729,15 @@ def _run(
                 # LL packs every expert, so a TensorList's first entry is insufficient.
                 compatible = (
                     (native_a4 or tiled) and routed_table is None and shared_table is None
-                    and not replay_active and not soft_clamp and rms_weight is None
+                    and not replay_active and rms_weight is None
+                    and (not soft_clamp or getattr(b, "_mlg_soft_ll", False))
                     and shared_probe_dtype in (None, torch.float8_e4m3fn)
                     and view[1] is not None and (view[0].data_ptr(), view[1].data_ptr()) == b._wire_pair
                 )
-                panels = b._ll_streams(compatible, (w1, w2, s1, s2), shared, native_a4, capturing)
+                panels = b._ll_streams(
+                    compatible, (w1, w2, s1, s2), shared, native_a4, capturing,
+                    getattr(l1_weights, "_mlg_panel_cache", None),
+                )
                 if panels is None:
                     # A fallback must not inherit LL channel or graph state.
                     ll = False

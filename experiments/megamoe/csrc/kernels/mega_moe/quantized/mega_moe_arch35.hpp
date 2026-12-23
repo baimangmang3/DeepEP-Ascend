@@ -283,7 +283,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
                       .actSubMode = tilingData->actSubMode,
                       .activationAlpha = tilingData->activationAlpha,
                       .activationBeta = tilingData->activationBeta,
-                      .deepInferQuant = Preweight});
+                      .deepInferQuant = Preweight,
+                      .mlgSoftPreweight = tilingData->softClamp == kMlgSoftPreweight});
     commonConfig_ = {.rankId = rankId_,
                      .worldSize = worldSize_,
                      .moeExpertPerRank = moeExpertPerRank_,
@@ -550,7 +551,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::InitSharedActivation(Pr
         .actSubMode = params_.tilingData->actSubMode,
         .activationAlpha = params_.tilingData->activationAlpha,
         .activationBeta = params_.tilingData->activationBeta,
-        .deepInferQuant = Preweight};
+        .deepInferQuant = Preweight,
+        .mlgSoftPreweight = params_.tilingData->softClamp == kMlgSoftPreweight};
     sharedEpilogueOp_.Init(epilogueParams);
     Get<M_VALUE>(shape) = commonConfig_.tokenNum;
     Get<N_VALUE>(shape) = commonConfig_.gmm1OutputDim;

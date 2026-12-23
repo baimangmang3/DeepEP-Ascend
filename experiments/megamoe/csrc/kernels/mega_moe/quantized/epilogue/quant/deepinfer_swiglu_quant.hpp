@@ -79,7 +79,26 @@ __simd_callee__ inline void SmoothMxLane(vector_float& x, float limit, vector_bo
     asc_select(x, z, cubic, regular);
 }
 
-template <bool ApplyRouteWeight, bool PackedFp4 = false, bool Smooth = false, bool PanelLayout = false>
+// Evaluate L*tanh(x/L) in FP32 registers. The near-zero path preserves tiny BF16 inputs.
+__simd_callee__ inline void MlgSoftBound(vector_float& x, float limit, vector_bool active) {
+    vector_float z, numerator, denominator, magnitude, threshold;
+    vector_bool small;
+    asc_abs(magnitude, x, active);
+    asc_duplicate_scalar(threshold, limit * 0.0009765625f);
+    asc_lt(small, magnitude, threshold, active);
+    asc_mul_scalar(z, x, 2.0f / limit, active);
+    // Beyond |x/L|=10 the FP32 result has already rounded to +/-limit.
+    asc_min_scalar(z, z, 20.0f, active);
+    asc_exp(z, z, active);
+    asc_add_scalar(numerator, z, -1.0f, active);
+    asc_add_scalar(denominator, z, 1.0f, active);
+    asc_div(z, numerator, denominator, active);
+    asc_mul_scalar(z, z, limit, active);
+    asc_select(x, x, z, small);
+}
+
+template <bool ApplyRouteWeight, bool PackedFp4 = false, bool Smooth = false, bool PanelLayout = false,
+          bool Mlg = false>
 __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __ubuf__ bfloat16_t* upInput,
                                              __ubuf__ uint8_t* output, __ubuf__ int16_t* scales,
                                              __ubuf__ float* routeWeights, uint32_t rows, uint32_t columns,
@@ -98,6 +117,7 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
     asc_duplicate_scalar(invBias, 0x7f000000u);
     // A panel contains 128 gate/up pairs per row. Load both A8 rows
     // before writing their in-place result so the four exps can overlap.
+    static_assert(!Mlg || (Smooth && !PackedFp4));
     constexpr bool Paired = PanelLayout && !PackedFp4 && !Smooth;
     constexpr uint32_t Batch = Paired ? 2U : 1U;
     constexpr uint32_t Vectors = 2U * Batch;
@@ -140,7 +160,10 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
             }
 #pragma unroll
             for (uint32_t pair = 0; pair < Vectors; ++pair) {
-                if constexpr (Smooth) {
+                if constexpr (Mlg) {
+                    MlgSoftBound(gate[pair], clamp, pairMask);
+                    MlgSoftBound(up[pair], clamp, pairMask);
+                } else if constexpr (Smooth) {
                     SmoothMxLane(gate[pair], clamp, pairMask);
                     SmoothMxLane(up[pair], clamp, pairMask);
                 } else {
@@ -155,6 +178,12 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                 asc_add_scalar(value[pair], value[pair], 1.0f, pairMask);
                 asc_div(value[pair], gate[pair], value[pair], pairMask);
                 asc_mul(value[pair], value[pair], up[pair], pairMask);
+                if constexpr (Mlg) {
+                    // Match the MLG preweight boundary, including the unweighted shared branch.
+                    vector_bfloat16_t rounded;
+                    asc_float2bfloat16_rn(rounded, value[pair], pairMask, ASC_POSITION_EVEN);
+                    asc_bfloat162float(value[pair], rounded, pairMask, ASC_POSITION_EVEN);
+                }
                 if constexpr (ApplyRouteWeight) asc_mul(value[pair], value[pair], routeWeight[pair / 2], pairMask);
             }
 #pragma unroll

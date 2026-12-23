@@ -143,7 +143,7 @@ def make_weights(experts, hidden, intermediate, seed, *, weight_bits=4):
 
 def expert_forward(
     x, w1, w2, *, route_weight=None, route_weight_before_quant=False, routed_mode="a8w4",
-    activation_clamp=None, soft_clamp=False, shared=False,
+    activation_clamp=None, soft_clamp=False, shared=False, mlg_round=False,
 ):
     """Evaluate a projection from dequantized input and planar weights.
 
@@ -169,6 +169,10 @@ def expert_forward(
     weight = None if route_weight is None else np.asarray(route_weight, dtype=np.float32).reshape(-1, 1)
     if shared and weight is not None:
         raise ValueError("Shared experts do not take routing weights")
+    if mlg_round:
+        if not (routed_mode == "a8w4" and soft_clamp and route_weight_before_quant):
+            raise ValueError("MLG BF16 rounding requires preweighted soft-clamped A8W4")
+        value = bf16(value)
     if weight is not None and route_weight_before_quant:
         value *= weight
     if route_weight_before_quant or routed_mode == "a4w4":

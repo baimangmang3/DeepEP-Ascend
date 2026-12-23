@@ -58,8 +58,14 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         raise ValueError("A4W4 and pre-quant routing require FP8 shared experts")
     clamp = config.get("activation_clamp", 10.0 if mx_input else None)
     soft = config.get("activation") == "swiglu_soft_clamp" or bool(config.get("soft_clamp"))
-    if config.get("activation", "swiglu") not in ("swiglu", "swiglu_soft_clamp") or (soft and mode != "a8w4"):
-        raise ValueError("Soft SwiGLU is only available with A8W4")
+    if config.get("activation", "swiglu") not in ("swiglu", "swiglu_soft_clamp") or (soft and mode == "a4w4"):
+        raise ValueError("Soft SwiGLU requires FP8 activations")
+    model = config["model"]
+    mlg_round = (pre and soft and mode == "a8w4"
+                 and (model["hidden"], model["intermediate_hidden"], model["num_topk"], model["num_shared_experts"])
+                 == (7168, 3072, 8, 1)
+                 and ((world in (8, 16, 32, 64) and model["num_experts"] == 576)
+                      or (world == 128 and model["num_experts"] == 640)))
     if (soft and clamp is None) or (clamp is not None and (not math.isfinite(clamp) or clamp <= 0)):
         raise ValueError("Invalid SwiGLU clamp")
     spec = dict(
@@ -72,7 +78,8 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         input=input_kind,
         routing=routing,
         check_tokens=check_tokens,
-        numerical_contract=(f"deepgemm_{mode}_pre_quant_v1" if pre else
+        numerical_contract=("mlg_bf16_before_route_v1" if mlg_round else
+                            f"deepgemm_{mode}_pre_quant_v1" if pre else
                             "a4w4_post_gmm2_route_weight_v1" if mode == "a4w4" else "ascend_post_gmm2_route_weight_v1"),
         deepgemm_input=mx_input and input_kind == "fp8",
         route_weight_before_quant=pre,
@@ -242,6 +249,7 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
                 shared=shared,
                 activation_clamp=spec["activation_clamp"],
                 soft_clamp=spec["activation"] == "swiglu_soft_clamp",
+                mlg_round=spec["numerical_contract"] == "mlg_bf16_before_route_v1",
             )
         return token, result
 

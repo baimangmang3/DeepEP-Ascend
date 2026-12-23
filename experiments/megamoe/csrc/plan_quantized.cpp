@@ -275,8 +275,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 "Plan BS must be in [1, max_tokens], max_tokens <= 65536");
     TORCH_CHECK(intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
                 "Plan intermediate_hidden must be divisible by 128, in [256,4096]");
-    TORCH_CHECK(shared_experts >= 0 && shared_experts <= 8 && (is_a8w4 || shared_experts == 0),
-                "Plan shared experts require W4A8, with count in [0,8]");
+    TORCH_CHECK(shared_experts >= 0 && shared_experts <= (is_a8w4 ? 8 : 1),
+                "Shared experts must be in [0,8] for W4 or [0,1] for A8W8");
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
                 "Plan ranks_per_node must divide EP");
     const auto optimized_required = OptimizedBufferSize(world, experts, max_tokens, topk, example.size(1),
@@ -288,7 +288,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(local_rank < 0 || !route_weight_before_quant, "Local compute does not support pre-quant routing");
     TORCH_CHECK(!route_weight_before_quant || is_a8w4, "Pre-quant routing requires W4");
     TORCH_CHECK(!variable_token_counts || is_a8w4, "variable_token_counts requires A8W4");
-    requires_optimized_ = local_rank >= 0 || is_a4w4 || route_weight_before_quant || variable_token_counts;
+    requires_optimized_ = local_rank >= 0 || is_a4w4 || route_weight_before_quant || variable_token_counts ||
+                          (!is_a8w4 && shared_experts > 0);
     const bool optimized_shape = !is_a8w4 || example.size(1) % 256 == 0;
     TORCH_CHECK(!requires_optimized_ || optimized_shape, "This MegaMoE mode requires a supported optimized shape");
     if (local_rank >= 0) {

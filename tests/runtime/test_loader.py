@@ -112,11 +112,15 @@ def test_native_loader_identity(monkeypatch, tmp_path, fault, dynamic):
 
     def import_native(name):
         imports.append(name)
-        assert len(loaded) == (2 if dynamic else 0)
+        assert len(loaded) == (2 if dynamic and name == "deep_ep._C" else 0)
         return module
 
     monkeypatch.setattr(_native.importlib, "import_module", import_native)
-    monkeypatch.setattr(_native, "_load_bundled_shmem", lambda directory, info: tmp_path)
+    def load_bundle(directory, info):
+        assert imports == ["torch", "torch_npu"]
+        return tmp_path
+
+    monkeypatch.setattr(_native, "_load_bundled_shmem", load_bundle)
     _native._load_native.cache_clear()
     try:
         if fault and fault != "source_link":

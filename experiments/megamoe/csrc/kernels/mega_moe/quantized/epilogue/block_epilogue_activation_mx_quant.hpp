@@ -69,6 +69,7 @@ public:
         float activationBeta{1.0f};
         uint32_t ubBaseBytes{0U};
         bool deepInferQuant{false};
+        bool mlgSoftPreweight{false};
         bool splitFp4Rows{false};
         Arguments() = default;
     };
@@ -177,6 +178,7 @@ private:
     float activationAlpha_{1.0f};
     float activationBeta_{1.0f};
     bool deepInferQuant_{false};
+    bool mlgSoftPreweight_{false};
 };
 
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
@@ -241,6 +243,7 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
     activationAlpha_ = params.activationAlpha;
     activationBeta_ = params.activationBeta;
     deepInferQuant_ = params.deepInferQuant;
+    mlgSoftPreweight_ = params.mlgSoftPreweight;
 
     constexpr auto ubOffsets = Detail::BuildActivationMxQuantUbOffsets<DataTypeIn, TileM, TileN, IsInterleaved_>();
     l0cOutUbFirst_ =
@@ -476,7 +479,11 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
             // gate/up每行先完整读入寄存器，再写更小的FP8输出；输出只覆盖已消费的up前缀。
             auto* output = reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput);
             auto* scales = reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale);
-            if (clampLimit_ < 0.0F) {
+            if (mlgSoftPreweight_) {
+                DeepInferSwiGluQuant<TopkWeightsPrefetch, false, true, false, true>(
+                    ubPointers.firstInput, ubPointers.secondInput, output, scales, RouteWeights(), tileRowCount,
+                    tileColumnCount, TileN, outputRowStrideElements, -clampLimit_);
+            } else if (clampLimit_ < 0.0F) {
                 DeepInferSwiGluQuant<TopkWeightsPrefetch, false, true>(
                     ubPointers.firstInput, ubPointers.secondInput, output, scales, RouteWeights(), tileRowCount,
                     tileColumnCount, TileN, outputRowStrideElements, -clampLimit_);

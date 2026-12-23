@@ -153,6 +153,9 @@ struct MegaMoeSendMaskBufferConfig {
     int32_t bufferCount;
     uint32_t bufferBytes;
 };
+// Keep the existing byte-sized tiling ABI. Nonzero selects a soft clamp.
+inline constexpr uint8_t kMlgSoftPreweight = 2U;
+
 struct MegaMoeOptimizedTilingData {
     uint32_t moeExpertPerRank;  // 本卡参与 topK 路由的 MoE 专家数，与 weight1 表达的专家数一致
     uint32_t bs;

@@ -133,13 +133,17 @@ def accuracy(
 
 def _needs_hccl(policy, world, per_host, capacity):
     """Only provision the cross-host communicator. SymmBuffer chooses the execution path."""
-    from .backend import ll_eligible
+    from .backend import ll_eligible, mlg_ll_shape
 
     model = policy["model"]
     mode = policy["routed_mode"]
+    mlg = (mode == "a8w4" and policy["activation"] == "swiglu_soft_clamp" and mlg_ll_shape(
+        world, model["num_experts"], model["num_topk"], model["hidden"], model["intermediate_hidden"],
+        model["num_shared_experts"], "fp8xfp4"
+    ))
     return (
         world > per_host and policy["route_weight_before_quant"] and mode in ("a8w4", "a4w4")
-        and policy["activation"] == "swiglu" and "rms_eps" not in policy
+        and (policy["activation"] == "swiglu" or mlg) and "rms_eps" not in policy
         and ll_eligible(world, per_host, model["num_experts"], model["num_shared_experts"],
                         model["hidden"], model["intermediate_hidden"], model["num_topk"], capacity,
                         "fp4xfp4" if mode == "a4w4" else "fp8xfp4", True)
@@ -255,8 +259,9 @@ def run(args, config, group):
     # runs each BS separately when capacity-specific measurements are wanted.
     capacity = max(config["bs_values"])
     hccl = _needs_hccl(policy, world, per_host, capacity)
-    if eight and (config["model"]["num_shared_experts"] or pre):
-        raise ValueError("A8W8 requires a post-weighted S0 plan")
+    if eight and (pre or config["model"]["num_shared_experts"] > 1 or
+                  (config["model"]["num_shared_experts"] and config["shared_weight_bits"] != 8)):
+        raise ValueError("A8W8 requires post-weighting and at most one shared FP8 expert")
     forward = fp4_fp4_mega_moe if packed else fp8_fp4_mega_moe
     collective_check(
         group,
