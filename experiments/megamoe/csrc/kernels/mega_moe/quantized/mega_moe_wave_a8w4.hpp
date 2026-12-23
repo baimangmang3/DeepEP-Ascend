@@ -167,7 +167,7 @@ private:
     __aicore__ inline bool OwnsSharedRows() const
     {
         const uint32_t count = Ops::Base::CeilDiv(commonConfig_.tokenNum, GMM1_TILE_M) *
-            Ops::Base::CeilDiv(commonConfig_.gmm1OutputDim / ACTIVATION_N_HALF, static_cast<uint32_t>(L1_TILE_N));
+            Ops::Base::CeilDiv(commonConfig_.gmm1OutputDim / ACTIVATION_N_HALF, SharedActivationColumns(params_.tilingData));
         return gmmExecutionConfig_.blockJob.jobIndex < count;
     }
 

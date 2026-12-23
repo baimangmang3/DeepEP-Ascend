@@ -148,6 +148,14 @@ HOST_DEVICE bool UseMlgDecode(const MegaMoeOptimizedTilingData* t)
     return t->mlgDecodeEnabled != 0U;
 }
 
+// Only split the planar shared activation. The shared MMAD and its FIX
+// layout stay N256. Preweight excludes the direct routed G1 UB path.
+HOST_DEVICE uint32_t SharedActivationColumns(const MegaMoeOptimizedTilingData* t)
+{
+    return UseMlgDecode(t) && t->topkWeightsPrefetch && t->clampLimit < 0.0f
+               ? L1_TILE_N / 2U : L1_TILE_N;
+}
+
 // Host buffer budgeting and device UB binding must use the same relay bound.
 HOST_DEVICE uint32_t CalcSendMaskExpertCapacity(const MegaMoeOptimizedTilingData* t, uint32_t routeCores)
 {

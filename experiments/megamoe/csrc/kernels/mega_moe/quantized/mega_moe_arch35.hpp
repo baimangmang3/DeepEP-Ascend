@@ -612,7 +612,7 @@ __aicore__ inline bool MegaMoe<TemplateMegaMoeTypeFunc>::TryRunSharedExpertActiv
         cursor.nextTile = blockIdx_;
         cursor.tileCount =
             Ops::Base::CeilDiv(commonConfig_.tokenNum, GMM1_TILE_M) *
-            Ops::Base::CeilDiv(commonConfig_.gmm1OutputDim / ACTIVATION_N_HALF, static_cast<uint32_t>(L1_TILE_N));
+            Ops::Base::CeilDiv(commonConfig_.gmm1OutputDim / ACTIVATION_N_HALF, SharedActivationColumns(params_.tilingData));
     }
     if (cursor.nextTile < cursor.tileCount) {
         ProblemShape shape;
@@ -625,9 +625,12 @@ __aicore__ inline bool MegaMoe<TemplateMegaMoeTypeFunc>::TryRunSharedExpertActiv
         timer_.SetWave(OptimizedAscendTimer::NO_WAVE);
         timer_.SetSlice(cursor.expert, 0U, commonConfig_.tokenNum);
         addr.timer = timer_.Enabled() ? &timer_ : nullptr;
+        // All shared FIX writes are visible here. Keep the original UB row
+        // stride and the per-core completion protocol for owners and idle cores.
         RunReadyGmm1ActivationTileA8W4<QuantOutType, SharedWeightType, bfloat16_t, QuantScaleOutType, QuantScaleOutType,
                                        GMM1_TILE_M>(sharedEpilogueOp_, shape, addr, gmmExecutionConfig_.blockJob,
-                                                    cursor.nextTile, 0U, OptimizedAscendTimer::AIV_SHARED_SWIGLU, true);
+                                                    cursor.nextTile, 0U, OptimizedAscendTimer::AIV_SHARED_SWIGLU, true,
+                                                    0U, SharedActivationColumns(params_.tilingData));
         timer_.ClearSlice();
         cursor.nextTile += blockNum_;
         if (cursor.nextTile >= cursor.tileCount) {
