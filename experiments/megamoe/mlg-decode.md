@@ -8,6 +8,12 @@
 2. 每层更新 `x`、`x_sf`、`topk_idx`、`topk_weights` 的前 B 行及对应权重。A8 层沿用原调用。A4 层仍需 FP8 共享输入，另更新 `x_A4` 和 `x_A4_sf`，路由权重用 `transform_mlg_a4_weights` 转换。
 3. 两者均调用 `fp8_fp4_mega_moe`，设置 `activation="swiglu_soft_clamp"`、`activation_clamp=7.0`。仅 A4 层传 `y_fp4=buf.x_A4[:B]`，不用 `x`、`timer` 或累计统计。输出为独立的 BF16 `y`。
 
+## 共享专家 N256 向量并行试验
+
+模型接口和权重布局不变。在独立的 A8W4 前乘配置下，使用 `route_weight_before_quant=True`、FP8 共享专家和软限幅。共享专家的完整 N256 激活行会一次展开 4 个 FP32 向量，保留 BF16 舍入与每 32 列一组的 MX 缩放。路由前乘及 N128 保留原向量宽度。前乘与上文的后乘混跑分开验证。
+
+本版仅做离线检查，未在设备上验证精度、性能与频率。请用相同前乘设置对比 BS 93、96、97、104、256 和长输入，核对共享输出、末次路由 GMM2 与整步耗时。EP128 仅白盒。
+
 ## Decode 选择
 
 [SelectMlgDecode](csrc/kernels/mega_moe/quantized/common/mega_moe_peermem.hpp) 按算子实际输入行数 B 选择，不能直接用模型请求并发数判断。EP64、每卡 9 个专家、32 AIC 和 64 AIV 的 A8W4 模型在满足上述形状、固定行数及 MTE rail 条件时，允许 **1 ≤ B ≤ min(256, 每卡容量)**。短路由每个索引占 11 位，TopK8 时最大索引为 2047。容量不再限于 3072。大批次切换到非 rail 协议时仍保留同一窗口内的计数及 rail 空间，避免移动输入和归并区域。所有 rank 必须使用相同构建。

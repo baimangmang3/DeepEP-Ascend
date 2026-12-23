@@ -457,6 +457,12 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
                                                reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale),
                                                reinterpret_cast<__ubuf__ float*>(weightUb_.GetPhyAddr()), tileRowCount,
                                                tileColumnCount, TileN, outputRowStrideElements, clampLimit_);
+                } else if (TileN == 256U && tileColumnCount == 256U) {
+                    DeepInferSwiGluQuant<true, false, 2U>(
+                        ubPointers.firstInput, ubPointers.secondInput,
+                        reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput),
+                        reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale), nullptr,
+                        tileRowCount, tileColumnCount, TileN, outputRowStrideElements, clampLimit_);
                 } else {
                     DeepInferSwiGluQuant<true, false>(ubPointers.firstInput, ubPointers.secondInput,
                                                 reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput),
