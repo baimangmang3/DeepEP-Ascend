@@ -71,3 +71,55 @@ def test_bf16_round_precedes_route_scale(monkeypatch, shared):
     reference.expert_forward(x, a, b, route_weight=weight, route_weight_before_quant=True, activation_clamp=7,
                              soft_clamp=True, shared=shared, mlg_round=True)
     np.testing.assert_array_equal(seen[0], expected)
+
+
+@pytest.mark.parametrize("ep", [8, 16, 32, 64, 128])
+@pytest.mark.parametrize("precision", ["A8W4", "A8W8"])
+def test_mlg_chunk_padding_and_physical_ids(ep, precision, monkeypatch):
+    """Exercise the actual wrapper on CPU. No transport or device kernel is run."""
+    torch = pytest.importorskip("torch")
+    from deep_ep_experimental.megamoe.mlg_inference import Layer, MlgInference
+
+    def fake_buffer(group, experts, capacity, topk, hidden, intermediate, **options):
+        assert experts == (640 if ep == 128 else 576)
+        assert options["route_weight_before_quant"] == (precision == "A8W4")
+        return SimpleNamespace(
+            x=torch.empty(capacity, hidden, dtype=torch.float8_e4m3fn),
+            x_sf=torch.empty(capacity, hidden // 32, dtype=torch.float8_e8m0fnu),
+            topk_idx=torch.empty(capacity, topk, dtype=torch.int32),
+            topk_weights=torch.empty(capacity, topk, dtype=torch.float32),
+        )
+
+    def fake_kernel(out, buf, **options):
+        nonlocal offset
+        size = len(out)
+        valid = max(0, min(rows - offset, size))
+        assert 0 < size <= 256
+        assert torch.equal(buf.topk_idx[:valid], physical[offset : offset + valid])
+        assert torch.equal(buf.topk_weights[:valid], gates[offset : offset + valid])
+        assert torch.all(buf.topk_weights[valid:size] == 0)
+        assert torch.all(buf.x[valid:size].view(torch.uint8) == 0)
+        assert torch.all(buf.x_sf[valid:size].view(torch.uint8) == 127)
+        assert torch.equal(buf.topk_idx[valid:size], lookup[:8].expand(size - valid, -1))
+        out[:, 0] = torch.arange(offset, offset + size) % 127
+        offset += size
+
+    monkeypatch.setattr(api, "SymmBuffer", fake_buffer)
+    monkeypatch.setattr(api, "fp8_fp4_mega_moe", fake_kernel)
+    group = SimpleNamespace(size=lambda: ep, rank=lambda: ep - 1)
+    session = MlgInference(group, precision, capacity=256, preweight=precision == "A8W4")
+    layer = Layer(precision, (), (), session.layout, ep - 1)
+    lookup = torch.tensor(session.layout.physical_ids(), dtype=torch.int32)
+    for rank in range(ep):
+        for slot, expert in enumerate(session.layout.local_expert_ids(rank)):
+            assert lookup[expert].item() == rank * session.layout.slots + slot
+    for rows, padded in ((93, 104), (104, 104), (0, 104), (257, 257), (256, 257), (1, 512)):
+        x = torch.full((rows, 7168), 32, dtype=torch.uint8).view(torch.float8_e4m3fn)
+        sf = torch.full((rows, 224), 121, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        ids = (torch.arange(rows * 8, dtype=torch.int32).reshape(rows, 8) + 570) % 576
+        gates = torch.full((rows, 8), 0.125)
+        physical = lookup[ids.long()]
+        offset = 0
+        y = session.forward(layer, x, sf, ids, gates, padded_bs=padded)
+        assert offset == padded and y.shape == (rows, 7168)
+        assert torch.equal(y[:, 0], torch.arange(rows) % 127)
