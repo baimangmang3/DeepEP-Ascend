@@ -25,7 +25,7 @@ __simd_callee__ inline void soft_bound(vector_float& x, float limit, vector_bool
     asc_select(x, x, z, small);
 }
 
-template <bool Soft, bool ApplyRouteWeight>
+template <bool Soft, bool ApplyRouteWeight, uint32_t Blocks = 1U>
 __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __ubuf__ bfloat16_t* upInput,
                                              __ubuf__ uint8_t* output, __ubuf__ int16_t* scales,
                                              __ubuf__ float* routeWeights, uint32_t rows, uint32_t columns,
@@ -47,17 +47,24 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
             auto pointer = routeWeights + row * 8U + 3U;
             asc_loadalign_brc_postupdate(routeWeight, pointer, 1);
         }
-        for (uint32_t col = 0; col < columns; col += 128U) {
-            vector_bfloat16_t gateBf16, upBf16;
-            vector_float gate[2], up[2], value[2];
-            asc_loadalign(gateBf16, gateInput + row * inputStride + col);
-            asc_loadalign(upBf16, upInput + row * inputStride + col);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[0]), reinterpret_cast<vector_bfloat16_t&>(gate[1]),
-                      zero, gateBf16);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[0]), reinterpret_cast<vector_bfloat16_t&>(up[1]), zero,
-                      upBf16);
+        // Shared N256 can expose four independent FP32 vectors. Load both
+        // halves before writing the compact output over the up-input prefix.
+        static_assert(Blocks == 1U || (Blocks == 2U && Soft && !ApplyRouteWeight));
+        for (uint32_t col = 0; col < columns; col += 128U * Blocks) {
+            vector_float gate[2 * Blocks], up[2 * Blocks], value[2 * Blocks];
 #pragma unroll
-            for (uint32_t pair = 0; pair < 2; ++pair) {
+            for (uint32_t block = 0; block < Blocks; ++block) {
+                const uint32_t offset = row * inputStride + col + block * 128U;
+                vector_bfloat16_t gateBf16, upBf16;
+                asc_loadalign(gateBf16, gateInput + offset);
+                asc_loadalign(upBf16, upInput + offset);
+                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[2 * block]),
+                          reinterpret_cast<vector_bfloat16_t&>(gate[2 * block + 1]), zero, gateBf16);
+                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[2 * block]),
+                          reinterpret_cast<vector_bfloat16_t&>(up[2 * block + 1]), zero, upBf16);
+            }
+#pragma unroll
+            for (uint32_t pair = 0; pair < 2 * Blocks; ++pair) {
                 if constexpr (Soft) {
                     soft_bound(gate[pair], -clamp, pairMask);
                     soft_bound(up[pair], -clamp, pairMask);
