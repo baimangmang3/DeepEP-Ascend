@@ -120,7 +120,9 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
                                                 const ActualShape& actualShape, uint32_t mLoc, uint32_t nLoc,
                                                 bool deferOutput = false, uint32_t slotBase = 0U)
 {
+    const int32_t pendingFix = gmmAddrInfo.pendingG1Fix;
     if (Get<M_VALUE>(actualShape) == 0U) {
+        if (pendingFix >= 0) Gmm1AsyncCompletion::WaitConsumer(pendingFix);
         return;
     }
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
@@ -147,6 +149,14 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
             l0cOutGm.Slice(Te::MakeCoord(mLoc + row, gateLoc), Te::MakeShape(count, Get<N_VALUE>(actualShape)));
         auto tensorBlockGmSecond =
             l0cOutGm.Slice(Te::MakeCoord(mLoc + row, upLoc), Te::MakeShape(count, Get<N_VALUE>(actualShape)));
+        // Keep the MTE3 -> V -> MTE2 UB credit above. The metadata tail
+        // is disjoint from gate/up. Exactly one FULL is consumed per tile,
+        // before either GM input copy and the common MTE2 -> V handoff.
+        const bool earlyWeight = row == 0U && pendingFix >= 0;
+        if (earlyWeight) {
+            activationQuantOp.LoadRouteWeights(gmmAddrInfo.metaInfoGlobal, mLoc, count);
+            Gmm1AsyncCompletion::WaitConsumer(pendingFix);
+        }
         // A large/skewed tile is written to GM as one tile. Even its last
         // short segment must read GM. Never use 'count' to choose the path.
         if (!RoutedG1Ub::Direct(gmmAddrInfo.routedG1Slots, Get<M_VALUE>(actualShape),
@@ -154,7 +164,9 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
             AscendC::Te::Copy(copyGm2Ub, tensorBlockUbFirst, tensorBlockGmFirst);
             AscendC::Te::Copy(copyGm2Ub, tensorBlockUbSecond, tensorBlockGmSecond);
         }
-        activationQuantOp.LoadRouteWeights(gmmAddrInfo.metaInfoGlobal, mLoc + row, count);
+        if (!earlyWeight) {
+            activationQuantOp.LoadRouteWeights(gmmAddrInfo.metaInfoGlobal, mLoc + row, count);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
         Std::tuple<int64_t, int64_t, int64_t, int64_t> epilogueShape{count, Get<N_VALUE>(actualShape), 0, 0};

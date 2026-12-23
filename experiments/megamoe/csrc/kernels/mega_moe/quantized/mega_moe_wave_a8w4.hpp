@@ -563,8 +563,14 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
             gmmExecutionConfig_, syncWorkspaceLayout_, params_.workspaceInfo, moeWeightTensorListAddrs_, op, addr,
             expertContext, begin.tokenIndexInExpert, tilesPerM);
         if constexpr (ASYNC_GMM1) {
-            // The GM issue flag has already been observed. Wait for both FIX writes.
-            Gmm1AsyncCompletion::WaitConsumer(readySequence);
+            // AIC observed the Dispatch flag before publishing this tile's issue
+            // sequence. Only metadata is ready now. FIX still owns gate and up.
+            if (MlgDecode() && params_.tilingData->topkWeightsPrefetch && addr.metaInfoGlobal != nullptr &&
+                rows > 0U && rows <= Aiv1ResidentUbLayout::ActivationRows && cursor.nextTile < tilesPerM) {
+                addr.pendingG1Fix = readySequence;
+            } else {
+                Gmm1AsyncCompletion::WaitConsumer(readySequence);
+            }
         }
         activationReadyFlag_ = RunReadyGmm1ActivationTileA8W4<QuantOutType, Weight1Type, bfloat16_t,
             QuantScaleOutType, QuantScaleOutType, GMM1_TILE_M, FuseGateUp>(

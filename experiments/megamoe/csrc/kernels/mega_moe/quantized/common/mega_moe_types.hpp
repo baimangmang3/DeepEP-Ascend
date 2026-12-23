@@ -66,6 +66,8 @@ struct GMMAddrInfo {
     bool gmm1AsyncCompletion = false;
     bool routedG1Slots = false;
     bool g1FirstPairGm = false;
+    // AIV1 only. Nonnegative when the first weight copy still owes a FIX wait.
+    int32_t pendingG1Fix = -1;
     // 完整专家行数，不是当前wave/slice的M；0表示未知，缓存策略保持默认。
     uint32_t expertTokenCount = 0U;
 };
