@@ -38,6 +38,24 @@ int main()
             }
         }
     }
+    // N128 covers exactly 24 non-overlapping slices of a 3072-column
+    // shared projection, including the corresponding four SF bytes per slice.
+    for (uint32_t bs : {1U, 93U, 96U, 104U, 256U, 257U, 4096U}) {
+        t.bs = bs;
+        t.mlgDecodeEnabled = opt::SelectMlgDecode(&t);
+        t.clampLimit = -7.0f;
+        t.topkWeightsPrefetch = 1U;
+        auto width = opt::SharedActivationColumns(&t);
+        assert(width == (bs <= 256U ? 128U : 256U));
+        assert(3072U % width == 0U && 3072U / width <= t.aicNum);
+        assert((3072U / width) * (width / 32U) == 96U);
+        t.clampLimit = 7.0f;
+        assert(opt::SharedActivationColumns(&t) == 256U);
+        t.clampLimit = -7.0f;
+        t.topkWeightsPrefetch = 0U;
+        assert(opt::SharedActivationColumns(&t) == 256U);
+    }
+    t.mlgDecodeEnabled = 0U;
     t.bs = 48;
     t.numMaxTokensPerRank = 1024;
     auto reject = [t](auto field, auto value) {

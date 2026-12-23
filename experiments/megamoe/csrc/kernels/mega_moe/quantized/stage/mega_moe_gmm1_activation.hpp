@@ -277,7 +277,7 @@ __aicore__ inline __gm__ int32_t* RunReadyGmm1ActivationTileA8W4(
     ActivationQuantOp& activationQuantOp, const ProblemShape& problemShape, const GMMAddrInfo& gmmAddrInfo,
     const BlockJobContext& blockJob, uint32_t loopIdx, uint32_t expertBeforeCnt,
     OptimizedAscendTimer::DynamicTimingType timingType = OptimizedAscendTimer::AIV_SWIGLU, bool deferOutput = false,
-    uint32_t slotBase = 0U)
+    uint32_t slotBase = 0U, uint32_t activationColumns = 0U)
 {
     using GmmConfig = GmmKernel::Config<true, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB, false,
                                         false, false, true, FuseGateUp>;
@@ -285,17 +285,17 @@ __aicore__ inline __gm__ int32_t* RunReadyGmm1ActivationTileA8W4(
     auto layouts = GmmConfig::BuildLayouts(config);
     auto gmC = Te::MakeTensor(
         Te::MakeMemPtr<Te::Location::GM>(reinterpret_cast<__gm__ ElementC*>(gmmAddrInfo.gmm1OutGlobal)), layouts.c);
+    const uint32_t tileN = activationColumns ? activationColumns : decltype(config)::GMM1_TILE_N;
     GmmKernel::BlockScheduler scheduler(
         {config.m, config.outputN, config.k},
         GmmKernel::BlockScheduler::Params{
-            Te::MakeCoord(static_cast<int64_t>(config.tileM), static_cast<int64_t>(decltype(config)::GMM1_TILE_N))});
+            Te::MakeCoord(static_cast<int64_t>(config.tileM), static_cast<int64_t>(tileN))});
     auto coord = scheduler.GetBlockCoord(loopIdx);
     auto shape = scheduler.GetBlockShape(coord);
     uint32_t m = Get<M_VALUE>(coord);
     uint32_t n = Get<N_VALUE>(coord);
     activationQuantOp.UpdateNextProblem({config.m, config.outputN, config.k, 0});
-    OptimizedAscendTimerTileScope timer(gmmAddrInfo.timer, timingType, m, n, Get<M_VALUE>(shape),
-                                        decltype(config)::GMM1_TILE_N);
+    OptimizedAscendTimerTileScope timer(gmmAddrInfo.timer, timingType, m, n, Get<M_VALUE>(shape), tileN);
     {
         GmmKernel::Gmm1Aiv1EpilogueTileA8W4<ElementC, typename GmmConfig::MakeLayoutC, true>(
             activationQuantOp, gmC, gmmAddrInfo, config, shape, m, n, deferOutput, slotBase);
