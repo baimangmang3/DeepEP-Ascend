@@ -25,6 +25,13 @@ static_assert(Pages + ScalePages <= 8);
 
 // Packed divides the halves across AIVs. A short A8 panel only uses
 // one half of AIV1, so its two existing slots can alternate by issue ID.
+__aicore__ inline bool alternateUp(const Flow& f, bool oneHalf)
+{
+    // AIC and AIV1 use the same all-task issue ID, including G2.
+    // A single M half fits a full 64 KiB bank even at 128 rows.
+    return !Packed && oneHalf && (f.a.bs <= 64U || (f.a.clamp < 0.0F && f.a.bs <= 128U));
+}
+
 struct UpSlot {
     uint32_t half, sequence;
     bool alternate;
@@ -177,7 +184,7 @@ struct Matrix {
         for (uint32_t halfM = 0; halfM < (Short ? 1U : 2U); ++halfM) {
             const uint32_t consumer = Packed ? halfM : 1U;
             const uint32_t valid = !Short && halfM == 0 ? 128 : t.rows - halfM * 128;
-            const UpSlot slot{halfM, serial, !Packed && Short && f.a.bs <= 64U};
+            const UpSlot slot{halfM, serial, alternateUp(f, Short)};
             const uintptr_t offset = slot.bank() * Page;
             if (!n) take<PIPE_FIX>(consumer, slot.credit());
             auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(offset + n * N * sizeof(bfloat16_t));

@@ -15,7 +15,7 @@ __aicore__ inline void activate(const Flow& f, const Tile& tile, Clock<Trace>& c
 {
     constexpr uint32_t lane = Packed && Half == 0 ? 0 : 1;
     constexpr uint32_t offset = Half * 128U;
-    const mx::UpSlot slot{Half, sequence, !Packed && f.a.bs <= 64U && tile.rows <= 128U};
+    const mx::UpSlot slot{Half, sequence, mx::alternateUp(f, tile.rows <= 128U)};
     const uint32_t base = slot.bank() * mx::Page;
     const uint32_t temp = 128 * 1024 + 1024 * slot.bank();
     auto* input = reinterpret_cast<__ubuf__ bfloat16_t*>(base);
