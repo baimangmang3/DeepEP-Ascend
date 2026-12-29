@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cstdint>
 #include <initializer_list>
+#include <utility>
 
 #include "../csrc/kernels/mega_moe/quantized/common/mega_moe_peermem.hpp"
 
@@ -61,4 +62,28 @@ int main()
     reject(&Tiling::groupedMatmulMode, opt::GROUPED_MATMUL_MODE_GENERAL);
     reject(&Tiling::groupedMatmulMode, opt::GROUPED_MATMUL_MODE_A4W4);
     reject(&Tiling::groupedMatmulMode, opt::GROUPED_MATMUL_MODE_A8W8_NZ);
+
+    // The routed GMM1 MLG optimization is a separate, generic Wave entry.
+    // It covers the four runtime EP layouts through BS 1024 and retains the
+    // existing shape and fixed-routing safeguards.
+    for (auto [ep, localExperts] : {std::pair<uint32_t, uint32_t>{8U, 72U},
+                                   {16U, 36U}, {32U, 18U}, {64U, 9U}}) {
+        t.epWorldSize = ep;
+        t.moeExpertPerRank = localExperts;
+        t.bs = 1024U;
+        assert(opt::UseMlgG1Wave(&t));
+        t.bs = 1025U;
+        assert(!opt::UseMlgG1Wave(&t));
+    }
+    t.epWorldSize = 8U;
+    t.moeExpertPerRank = 72U;
+    t.bs = 1024U;
+    auto rejectG1 = [t](auto field, auto value) {
+        Tiling other = t;
+        other.*field = value;
+        assert(!opt::UseMlgG1Wave(&other));
+    };
+    rejectG1(&Tiling::variableTokenCounts, 1U);
+    rejectG1(&Tiling::topkWeightsPrefetch, 1U);
+    rejectG1(&Tiling::h, 5120U);
 }

@@ -174,12 +174,7 @@ private:
     __aicore__ inline bool UseRoutedG1Slots() const
     {
         const auto* t = params_.tilingData;
-        const bool ep = t->epWorldSize == 8U || t->epWorldSize == 16U ||
-                        t->epWorldSize == 32U || t->epWorldSize == 64U;
-        return ASYNC_GMM1 && FuseGateUp && !computeReplay_ && ep && t->bs > 0U && t->bs <= 256U &&
-               !t->variableTokenCounts && !t->topkWeightsPrefetch && t->h == 7168U && t->hiddenDim == 6144U &&
-               t->topK == 8U && t->sharedExpertNum == 1U && (t->epWorldSize * t->moeExpertPerRank == 576U || (t->epWorldSize == 8U && t->moeExpertPerRank == 9U)) &&
-               t->aicNum == 32U && t->blockAivNum == 64U;
+        return ASYNC_GMM1 && FuseGateUp && !computeReplay_ && UseMlgG1Wave(t);
     }
 
     uint32_t firstG1_ = 0U;

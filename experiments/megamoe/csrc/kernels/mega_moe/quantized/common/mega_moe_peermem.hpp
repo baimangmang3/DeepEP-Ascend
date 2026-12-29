@@ -133,6 +133,23 @@ HOST_DEVICE bool UseMlgPeerWindow(const MegaMoeOptimizedTilingData* t)
            t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
 }
 
+// Routed GMM1's two-slot UB path is independent from the EP64-only compact
+// decode protocol above.  It is safe for the supported 576-expert layouts at
+// every runtime EP in the MLG model family.  Larger expert tiles keep the
+// existing GM fallback inside RoutedG1Ub::Direct.
+HOST_DEVICE bool UseMlgG1Wave(const MegaMoeOptimizedTilingData* t)
+{
+    const bool ep = t->epWorldSize == 8U || t->epWorldSize == 16U ||
+                    t->epWorldSize == 32U || t->epWorldSize == 64U;
+    const bool modelExperts = t->epWorldSize * t->moeExpertPerRank == 576U ||
+                              (t->epWorldSize == 8U && t->moeExpertPerRank == 9U);
+    return ep && modelExperts && t->bs > 0U && t->bs <= W4A8_WAVE_MAX_TOKENS &&
+           t->h == 7168U && t->hiddenDim == 6144U && t->topK == 8U && t->sharedExpertNum == 1U &&
+           t->variableTokenCounts == 0U && t->topkWeightsPrefetch == 0U &&
+           t->aicNum == 32U && t->blockAivNum == 64U &&
+           t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
+}
+
 // The two inline route IDs each have 11 bits. They address the current
 // batch, not the capacity of the peer window or the padded expert stride.
 HOST_DEVICE bool SelectMlgDecode(const MegaMoeOptimizedTilingData* t)
