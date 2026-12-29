@@ -616,11 +616,13 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
     SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
     SyncFuncStatic<AscendC::HardEvent::V_MTE3, SYNC_EVENT_ID3>();
     bool routePosted = false;
+    const bool inlineRoutes = Local && common.worldSize == 64U && common.topK > 0U &&
+                              common.tokenNum <= (1U << 11U) / common.topK;
     GlobalTensor<int32_t> dstRouteGm;
     for (int32_t ownedIdx = 0; ownedIdx < ownedExpertNum; ++ownedIdx) {
         const int32_t routeCount = scratch.sendCntAccTensor.GetValue(ownedIdx);
         if constexpr (Local) {
-            if (routeCount == 0 || routeCount > 2)
+            if (!inlineRoutes || routeCount == 0 || routeCount > 2)
                 scratch.sendCntAccTensor.SetValue(ownedIdx, static_cast<int32_t>(epochWord | static_cast<uint32_t>(routeCount)));
         }
         if (routeCount == 0) {
@@ -629,7 +631,7 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
         // Epoch remains in bits 31:24. Bit 23 selects the inline
         // representation, bit 22 selects one or two 11-bit positions.
         if constexpr (Local) {
-            if (routeCount == 1 || routeCount == 2) {
+            if (inlineRoutes && (routeCount == 1 || routeCount == 2)) {
                 const uint32_t off = static_cast<uint32_t>(ownedIdx) * routeStrideItems;
                 uint32_t word = 0x800000U | static_cast<uint32_t>(routeTensor.GetValue(off));
                 if (routeCount == 2) {
@@ -781,7 +783,8 @@ __aicore__ inline void GatherAndSendExpertCompactRoutes(const AivJobContext& job
     if (UseDecodeRailRouting(params.tilingData)) {
         // Assign one AIV per peer when each rank exposes 64 route jobs.
         // All token stores have already finished at the local input barrier.
-        if (job.totalJobs == 64U && UseMlgDecode(params.tilingData)) {
+        if (job.totalJobs == 64U && params.tilingData->epWorldSize == 64U &&
+            params.tilingData->moeExpertPerRank == 9U && UseMlgDecode(params.tilingData)) {
             // Use the existing compaction VF on this rank's topk tensor. Keep the
             // exact peer index slots and the single source-major count publication.
             const int32_t ownedExpertNum = static_cast<int32_t>(common.moeExpertPerRank);

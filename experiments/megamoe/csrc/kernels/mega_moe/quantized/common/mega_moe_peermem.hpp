@@ -113,24 +113,33 @@ HOST_DEVICE int64_t CalcRailTopkIdsRecvSize(const MegaMoeOptimizedTilingData* ti
         CalcServerNum(static_cast<int64_t>(tilingData->epWorldSize)) * CalcRailTopkIdsSlotBytes(tilingData), ALIGN_512);
 }
 
+HOST_DEVICE bool IsMlgDecodeShape(const MegaMoeOptimizedTilingData* t)
+{
+    const bool ep = t->epWorldSize == 8U || t->epWorldSize == 16U ||
+                    t->epWorldSize == 32U || t->epWorldSize == 64U;
+    return ep && t->epWorldSize * t->moeExpertPerRank == 576U &&
+           t->h == 7168U && t->hiddenDim == 6144U && t->topK == 8U && t->sharedExpertNum == 1U &&
+           t->variableTokenCounts == 0U && t->topkWeightsPrefetch == 0U &&
+           t->topoType == TOPO_TYPE_MTE && t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
+}
+
 // Rail grouping follows the donor's eight-rank servers. A partial final server
 // falls back to direct routing; single-server EP2..8 is also supported.
 HOST_DEVICE bool UseDecodeRailRouting(const MegaMoeOptimizedTilingData* t)
 {
+    const bool mlgLargeBatch = IsMlgDecodeShape(t) && t->bs <= W4A8_WAVE_MAX_TOKENS;
     return t->variableTokenCounts == 0U && t->topoType == TOPO_TYPE_MTE &&
-           UsesCountEpochInputReady(t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, t->bs) &&
+           (UsesCountEpochInputReady(t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, t->bs) ||
+            mlgLargeBatch) &&
            (t->epWorldSize <= MEGA_MOE_SERVER_SIZE || t->epWorldSize % MEGA_MOE_SERVER_SIZE == 0) &&
            t->blockAivNum > CalcServerNum(t->epWorldSize);
 }
 
 // OptimizedBufferSize reserves padded counts and rail storage for the whole
-// session. Keep payload offsets stable even when successive calls cross BS256.
+// session. Keep payload offsets stable across all supported MLG EP layouts.
 HOST_DEVICE bool UseMlgPeerWindow(const MegaMoeOptimizedTilingData* t)
 {
-    return t->epWorldSize == 64U && t->moeExpertPerRank == 9U &&
-           t->h == 7168U && t->hiddenDim == 6144U && t->topK == 8U && t->sharedExpertNum == 1U &&
-           t->variableTokenCounts == 0U && t->topoType == TOPO_TYPE_MTE &&
-           t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
+    return IsMlgDecodeShape(t);
 }
 
 // Routed GMM1's two-slot UB path is independent from the EP64-only compact
@@ -150,13 +159,12 @@ HOST_DEVICE bool UseMlgG1Wave(const MegaMoeOptimizedTilingData* t)
            t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
 }
 
-// The two inline route IDs each have 11 bits. They address the current
-// batch, not the capacity of the peer window or the padded expert stride.
+// MLG Decode uses the source-major count/route protocol through BS1024. Only
+// EP64 with BS*TopK <= 2048 uses the compact two-route inline representation.
 HOST_DEVICE bool SelectMlgDecode(const MegaMoeOptimizedTilingData* t)
 {
-    constexpr uint32_t maxInlineItems = 1U << 11U;
     return UseMlgPeerWindow(t) && t->aicNum == 32U && t->blockAivNum == 64U &&
-           t->bs > 0U && t->bs <= t->numMaxTokensPerRank && t->bs <= maxInlineItems / t->topK &&
+           t->bs > 0U && t->bs <= t->numMaxTokensPerRank && t->bs <= W4A8_WAVE_MAX_TOKENS &&
            UseDecodeRailRouting(t);
 }
 

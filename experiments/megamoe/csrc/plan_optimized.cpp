@@ -49,10 +49,10 @@ void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, u
     const uint32_t experts = t.epWorldSize * t.moeExpertPerRank;
     const uint32_t base = experts / route_cores;
     const bool rail = optimized::UseDecodeRailRouting(&t);
-    // In local MLG mode TryRelayCompactRoutes needs one full row per local expert.
-    // 9 * 96 words do not fit in the original 8 * 96 input or the six 512-byte slots.
-    // Only increase the local scratch capacity. Peer window strides still use max_tokens.
-    const uint32_t compact_items = optimized::UseMlgDecode(&t)
+    // The EP64 local fast path needs one full row per local expert. Other MLG
+    // EP layouts use the rail relay path and keep the ordinary route capacity.
+    const bool local_mlg = optimized::UseMlgDecode(&t) && t.epWorldSize == 64U && t.moeExpertPerRank == 9U;
+    const uint32_t compact_items = local_mlg
         ? t.moeExpertPerRank * AlignUp(t.bs, uint32_t{optimized::INT32_PER_256B})
         : 0U;
     t.sendMaskCoreCountWithExtraExpert = experts % route_cores;

@@ -33,10 +33,7 @@ int main()
         for (uint32_t bs = 0; bs <= cap + 1; ++bs) {
             t.bs = bs;
             assert(opt::UseMlgPeerWindow(&t));
-            assert(opt::SelectMlgDecode(&t) == (bs > 0 && bs <= cap && bs <= 256));
-            if (opt::SelectMlgDecode(&t)) {
-                assert(bs * t.topK - 1 <= 0x7ffU);
-            }
+            assert(opt::SelectMlgDecode(&t) == (bs > 0 && bs <= cap && bs <= 1024));
         }
     }
     t.bs = 48;
@@ -46,9 +43,10 @@ int main()
         other.*field = value;
         assert(!opt::SelectMlgDecode(&other));
     };
-    for (uint32_t ep : {8U, 16U, 32U, 128U}) {
+    for (uint32_t ep : {128U}) {
         reject(&Tiling::epWorldSize, ep);
     }
+    reject(&Tiling::topkWeightsPrefetch, 1U);
     reject(&Tiling::moeExpertPerRank, 8);
     reject(&Tiling::aicNum, 24);
     reject(&Tiling::blockAivNum, 32);
@@ -86,4 +84,16 @@ int main()
     rejectG1(&Tiling::variableTokenCounts, 1U);
     rejectG1(&Tiling::topkWeightsPrefetch, 1U);
     rejectG1(&Tiling::h, 5120U);
+
+    for (auto [ep, localExperts] : {std::pair<uint32_t, uint32_t>{8U, 72U},
+                                   {16U, 36U}, {32U, 18U}, {64U, 9U}}) {
+        t.epWorldSize = ep;
+        t.moeExpertPerRank = localExperts;
+        t.numMaxTokensPerRank = 1024U;
+        t.bs = 1024U;
+        assert(opt::UseMlgPeerWindow(&t));
+        assert(opt::SelectMlgDecode(&t));
+        t.bs = 1025U;
+        assert(!opt::SelectMlgDecode(&t));
+    }
 }

@@ -121,7 +121,10 @@ __aicore__ inline LocalTensor<ActivationType> GetDispatchCopyBuffer(const TokenD
 // The route tag and a prefetched weight must never share word zero.
 __aicore__ inline bool UsePackedDispatchRoute(const Params& params)
 {
-    return UseMlgDecode(params.tilingData) && params.tilingData->topkWeightsPrefetch == 0U;
+    constexpr uint32_t maxInlineItems = 1U << 11U;
+    const auto* t = params.tilingData;
+    return UseMlgDecode(t) && t->epWorldSize == 64U && t->topkWeightsPrefetch == 0U &&
+           t->topK > 0U && t->bs <= maxInlineItems / t->topK;
 }
 
 template <bool IsBufferReuse, bool TopkWeightsPrefetch, typename ActivationType>
@@ -228,7 +231,7 @@ __aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, 
     remoteRankGlobalTensor.SetGlobalBuffer(
         reinterpret_cast<__gm__ ActivationType*>(winRankAddr[remoteRankIdx] + context.quantWinOffset));
     uint32_t encoded = 0U;
-    if (copyNum <= 2 && UseMlgDecode(params.tilingData)) {
+    if (copyNum <= 2 && UsePackedDispatchRoute(params)) {
         const uint32_t slot = static_cast<uint32_t>(copyStartIdx / context.routeIndexAlignSize);
         // Each source owns nine counters padded to 16 words. If the copy ring
         // overlaps the snapshot, fetch the original tagged word from GM.
@@ -443,7 +446,9 @@ __aicore__ inline void DispatchOwnedExpertRows(const TokenDispatchConfig& contex
     uint32_t coreGlobalRowEnd = coreRange.expertGlobalRowBegin + coreRange.localExpertRowEnd;
     // prefix 单调递增，二分找到与本核首行相交的第一个 source rank，避免从 rank 0 线性扫描。
     uint32_t sourceRankIdx = FindDispatchSourceRank(common, scratch, localExpertId, coreGlobalRowBegin);
-    if (UseMlgDecode(params.tilingData) && async == nullptr) {
+    // The clipped single-interval reader relies on the EP64 compact count
+    // layout. Other MLG EPs and BS>256 use the generic source-rank walker.
+    if (UsePackedDispatchRoute(params) && async == nullptr) {
         // Each local owner has a single clipped contiguous interval.
         // Start MTE2 at the first nonempty peer instead of buffering
         // all route descriptors. The resident inclusive prefix is final.
@@ -845,7 +850,7 @@ __aicore__ inline int32_t PrepareMoeExpertTokenCountTable(const MoeStageCommonCo
     }
     SyncFuncStatic<AscendC::HardEvent::S_V, SYNC_EVENT_ID2>();
 
-    if (UseMlgDecode(params.tilingData)) {
+    if (UsePackedDispatchRoute(params)) {
         asc_vf_call<RestorePairCountsVF>(reinterpret_cast<__ubuf__ uint32_t*>(scratch.cumsumInfoTensor.GetPhyAddr()),
                                          common.moeExpertPerRank);
         PipeBarrier<PIPE_V>();
