@@ -26,8 +26,14 @@ enum class InputPreparationMode {
 
 MEGAMOE_SHARED_POLICY_INLINE constexpr InputPreparationMode SelectInputPreparationMode(bool isA8W4,
                                                                                        uint32_t sharedExperts,
-                                                                                       uint32_t protocolBs)
+                                                                                       uint32_t protocolBs,
+                                                                                       bool variableTokenCounts = false)
 {
+    // Ragged calls cannot use the count/epoch handshake.  The per-rank row
+    // counts may differ, so every rank must reach the shared barrier path.
+    if (variableTokenCounts) {
+        return InputPreparationMode::AllAivRankBarrier;
+    }
     // protocolBs 是全卡一致的协议上界：跨越 decode 阈值的 ragged 调用也会选同一握手，
     // 共享GEMM分块仍可各卡独立。
     if (UsesCountEpochInputReady(isA8W4, protocolBs)) {

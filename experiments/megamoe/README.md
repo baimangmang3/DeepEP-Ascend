@@ -415,7 +415,8 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 | `--capacity 1024` | 指定 API 和 Golden 共同使用的 SymmBuffer capacity，默认取 BS 列表最大值 |
 | `--variable-token-counts` / `--no-variable-token-counts` | 在相同等长输入上对比变长和固定协议，省略时使用 API 默认值。实际变长输入用下方的级联测试 |
 | `--require-ll` | LL 专项验收时要求所有 rank 在 warmup 后实际使用 LL panel，任一 rank 回退即失败 |
-| `--routing balanced\|random\|skewed` | 默认 balanced；random/skewed 用于精度压力测试 |
+| `--routing balanced\|random\|skewed` | 默认 balanced；random/skewed 用于精度压力测试，也可改变专家负载分布 |
+| `--num-experts E` | 覆盖配置中的全局路由专家数。E 必须能被 EP size 整除，适用于通用 MegaMoE 路径 |
 | `--no-timer` | 关闭打点和解析；默认自动保存、解析主节点 rank0～7 |
 | `--no-parse-timer` | 跳过自动流水解析，保留原始 timer 和耗时拆分 |
 | `--ep-size 32\|64\|128` | 默认64；分别为4/8/16台八卡机器 |

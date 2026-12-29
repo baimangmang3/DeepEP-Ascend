@@ -14,7 +14,7 @@ from .timer.w4a8.__main__ import parse_ranks
 from .performance import aligned_forward, alignment_config, collect_profile, summarize_rounds
 
 
-def load_config(name, bs_values=None):
+def load_config(name, bs_values=None, num_experts=None):
     path = Path(name)
     if not path.is_file():
         path = files(__package__).joinpath("configs", name + ".json")
@@ -30,6 +30,10 @@ def load_config(name, bs_values=None):
         raise ValueError("Model must specify H, intermediate width, global experts, top-k and shared experts")
     if bs_values is not None:
         config["bs_values"] = [int(part) for part in bs_values.split(",")]
+    if num_experts is not None:
+        if type(num_experts) is not int or num_experts <= 0:
+            raise ValueError("num_experts override must be a positive integer")
+        config["model"] = dict(config["model"], num_experts=num_experts)
     batches = config["bs_values"]
     if (
         not batches
@@ -121,6 +125,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
     parser.add_argument("--bs-values", help="Only model config override, e.g. 96,4096")
+    parser.add_argument(
+        "--num-experts",
+        type=int,
+        help="Override global routed expert count for the generic MegaMoE path; must divide EP size",
+    )
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
     parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
     parser.add_argument(
@@ -141,7 +150,7 @@ def main():
     args = parser.parse_args()
     if args.measure_timer and args.mode != "perf":
         parser.error("--measure-timer requires --mode perf")
-    config = load_config(args.config, args.bs_values)
+    config = load_config(args.config, args.bs_values, args.num_experts)
     if args.check_tokens < 0 or not 0 < args.relative_rmse < 1:
         parser.error("Invalid accuracy sample count or tolerance")
     import torch

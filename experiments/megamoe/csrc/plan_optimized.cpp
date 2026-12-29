@@ -40,7 +40,7 @@ void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, u
     const uint32_t quant_in = AlignUp(t.h, 128U) * 2U;
     const auto input_mode =
         optimized::SelectInputPreparationMode(t.groupedMatmulMode == optimized::GROUPED_MATMUL_MODE_A8W4,
-                                              t.sharedExpertNum, t.bs);
+                                              t.sharedExpertNum, t.bs, t.variableTokenCounts != 0U);
     const uint32_t route_cores =
         input_mode == optimized::InputPreparationMode::Aiv1RouteOverlap ? t.aicNum : t.blockAivNum;
     const uint32_t max_experts = optimized::CalcSendMaskExpertCapacity(&t, route_cores);
