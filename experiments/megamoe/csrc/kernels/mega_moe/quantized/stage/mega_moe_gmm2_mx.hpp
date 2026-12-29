@@ -193,7 +193,7 @@ __aicore__ inline void RunGmm2A8W8(const GmmExecutionConfig& gmmConfig, const GM
 {
     // Shared FP8 projections are prepared as NZ independently of the routed ND layout.
     if (IsShared || gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ ||
-        gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ) {
+        gmmConfig.groupedMatmulMode == ::MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ) {
         RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, true, Gmm1TileM,
                        IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady>(
             problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,

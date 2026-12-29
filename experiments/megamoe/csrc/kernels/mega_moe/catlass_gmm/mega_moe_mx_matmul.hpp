@@ -61,6 +61,11 @@ class CatlassMxMatmul {
     static constexpr bool RoutedMx4 = Config::IS_WEIGHT_NZ && !Config::IS_SHARED &&
         std::is_same_v<A, __fp4e2m1x2> && std::is_same_v<B, __fp4e2m1x2>;
     static constexpr int MmadK = RoutedMx4 ? 256 : 128;
+public:
+    static constexpr uint32_t L1K = static_cast<uint32_t>(PanelK);
+    static constexpr uint32_t L0K = static_cast<uint32_t>(MmadK);
+    static constexpr uint32_t SCALE_STRIPS = 2U;
+private:
     using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<MmadK>>;
     using Block = Catlass::Gemm::Block::MegaMoeBlockMmadMx<Policy, L1, L0, A, B, C, void, TileCopy>;
     Catlass::Gemm::Block::MegaMoeResource resource_;

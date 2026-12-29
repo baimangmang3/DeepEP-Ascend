@@ -864,7 +864,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
     // Dispatch、GMM1、SwiGLU、GMM2 与 Combine 使用同一 wave 边界滚动推进。
     if constexpr (NativeA4 && g_coreType == AIC) {
-        if (gmmExecutionConfig_.groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ) {
+        if (gmmExecutionConfig_.groupedMatmulMode == ::MegaMoeImpl::MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ) {
             // G1 and G2 use the same NZ wave specialization. Reuse only
             // the on-core pipeline. InitBlockMmad rebinds N/K on each switch.
             using RoutedConfig = GmmKernel::Config<false, QuantOutType, QuantOutType, bfloat16_t,

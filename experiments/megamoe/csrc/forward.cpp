@@ -246,7 +246,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     if (a4) {
         // Generic MX and A4_NZ have identical host workspace bounds. Actual
         // packed rows are half width. Keep masks, scales and shared rows full.
-        local_opt_tiling.groupedMatmulMode = MegaMoeOptimizedImpl::GROUPED_MATMUL_MODE_A4W4_NZ;
+        local_opt_tiling.groupedMatmulMode = ::MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4_NZ;
         mega_moe_mlg_a4_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), opt(x_a4), opt(sf_a4),
             ptr(context_), ptr(x), opt(x_scales), ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr,
             sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr, ptr(y), ptr(expert_tokens), ptr(workspace_), tiling, ffts_);
